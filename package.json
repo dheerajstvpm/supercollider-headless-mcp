@@ -16,7 +16,8 @@
   "scripts": {
     "build": "tsc",
     "prepublishOnly": "npm run build",
-    "release": "npm version patch && pnpm run build && git push && git push --tags && npm publish --tag=next --access public"
+    "release": "npm version patch && pnpm run build && git push && git push --tags && npm publish --access public",
+    "release:next": "npm version patch && pnpm run build && git push && git push --tags && npm publish --tag=next --access public"
   },
   "keywords": [
     "mcp",
