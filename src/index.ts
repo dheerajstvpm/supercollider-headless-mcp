@@ -54,6 +54,10 @@ const EXPORT_WAV_SCHEMA = z.object({
 
 const GET_STATUS_SCHEMA = z.object({});
 
+const CHECK_UPDATES_SCHEMA = z.object({
+  includePrerelease: z.boolean().optional().default(false).describe("Include pre-release versions (alpha, beta, rc)")
+});
+
 const CREATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.CREATE_SCD_FILE_SCHEMA;
 const UPDATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.UPDATE_SCD_FILE_SCHEMA;
 const PLAY_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.PLAY_SCD_FILE_SCHEMA;
@@ -195,6 +199,17 @@ class SuperColliderMCPServer {
             properties: {}
           }
         },
+        {
+          name: "check_updates",
+          description: "Check npm registry for newer versions of supercollider-headless-mcp package.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              includePrerelease: { type: "boolean", description: "Include pre-release versions (alpha, beta, rc)", default: false }
+            },
+            required: []
+          }
+        },
         ...SCD_FILE_TOOLS
       ]
     }));
@@ -216,6 +231,8 @@ class SuperColliderMCPServer {
             return await this.handleExportWav(EXPORT_WAV_SCHEMA.parse(args));
           case "get_status":
             return await this.handleGetStatus(GET_STATUS_SCHEMA.parse(args));
+          case "check_updates":
+            return await this.handleCheckUpdates(CHECK_UPDATES_SCHEMA.parse(args));
           case "create_scd_file":
             return await this.handleCreateScdFile(CREATE_SCD_FILE_SCHEMA.parse(args));
           case "update_scd_file":
@@ -600,6 +617,90 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
         text: JSON.stringify({ success: true, status }, null, 2)
       }]
     };
+  }
+
+  private async handleCheckUpdates(args: z.infer<typeof CHECK_UPDATES_SCHEMA>) {
+    const packageName = "supercollider-headless-mcp";
+    const currentVersion = "0.1.6";
+
+    try {
+      const url = `https://registry.npmjs.org/${packageName}/latest`;
+      const response = await fetch(url, {
+        headers: { "Accept": "application/json" },
+        redirect: "follow"
+      });
+
+      if (!response.ok) {
+        throw new Error(`npm registry error: ${response.status}`);
+      }
+
+      const data = await response.json() as { version: string; dist: { tarball: string }; time: { modified: string } };
+      const latestVersion = data.version;
+
+      // Also check for pre-release if requested
+      let latestPrerelease = null;
+      if (args.includePrerelease) {
+        const allUrl = `https://registry.npmjs.org/${packageName}`;
+        const allResponse = await fetch(allUrl, { headers: { "Accept": "application/json" } });
+        if (allResponse.ok) {
+          const allData = await allResponse.json() as { versions: Record<string, any>; "dist-tags": Record<string, string> };
+          const versions = Object.keys(allData.versions).sort((a, b) => {
+            // Simple semver comparison
+            const pa = a.split('.').map(Number);
+            const pb = b.split('.').map(Number);
+            for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+              const ca = pa[i] || 0;
+              const cb = pb[i] || 0;
+              if (ca !== cb) return ca - cb;
+            }
+            return 0;
+          });
+          latestPrerelease = versions[versions.length - 1];
+        }
+      }
+
+      const hasUpdate = this.compareVersions(currentVersion, latestVersion) < 0;
+      const hasPrereleaseUpdate = latestPrerelease && this.compareVersions(currentVersion, latestPrerelease) < 0;
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            currentVersion,
+            latestVersion,
+            latestPrerelease,
+            hasUpdate,
+            hasPrereleaseUpdate,
+            updateCommand: hasUpdate ? `npm install -g ${packageName}@latest` : null,
+            prereleaseCommand: hasPrereleaseUpdate ? `npm install -g ${packageName}@next` : null,
+            registryUrl: `https://www.npmjs.com/package/${packageName}`
+          }, null, 2)
+        }]
+      };
+    } catch (error) {
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: false,
+            currentVersion,
+            error: error instanceof Error ? error.message : String(error)
+          }, null, 2)
+        }]
+      };
+    }
+  }
+
+  private compareVersions(a: string, b: string): number {
+    const pa = a.split('.').map(v => parseInt(v.replace(/[^\d]/g, '')) || 0);
+    const pb = b.split('.').map(v => parseInt(v.replace(/[^\d]/g, '')) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const ca = pa[i] || 0;
+      const cb = pb[i] || 0;
+      if (ca !== cb) return ca - cb;
+    }
+    return 0;
   }
 
   private async handleCreateScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>) {
