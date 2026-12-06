@@ -9,11 +9,12 @@
 
 An **Model Context Protocol (MCP) server** that gives any MCP-compatible LLM unrestricted access to **SuperCollider** audio synthesis (`scsynth`) and algorithmic composition (`sclang`) — **zero manual installation required**.
 
-## 🆕 v0.1.9 Highlights
+## 🆕 v0.1.11 Highlights
 
-- **`inspect_sc_class`** — Compiler reflection: exact class hierarchy, all class/instance methods with argument names & defaults
+- **`inspect_sc_class`** — Compiler reflection: exact class hierarchy, all class/instance methods with argument names & defaults (`prototypeFrame`)
 - **`lookup_sc_docs`** — Official `.schelp` documentation parsed to clean Markdown with runnable examples
 - **`HelpSource/` preserved** in headless runtime for offline SCDoc lookups
+- **File-First `.scd` Tools** — `create_scd_file`, `update_scd_file`, `play_scd_file`, and universal `export_scd_to_wav`
 - **Portable `SKILL.md`** — drop into any project for structured composition workflows (Claude Code, Copilot, Cursor, Cline)
 
 ## 🚀 One-Command Installation
@@ -27,7 +28,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes **10 MCP tools + 3 reusable prompts** for audio synthesis, algorithmic composition, and **file-first music workflows**
+5. Exposes **13 MCP tools + 3 reusable prompts** for audio synthesis, algorithmic composition, and **file-first music workflows**
 
 ## 📦 Supported MCP Clients
 
@@ -149,7 +150,7 @@ await mcp.callTool("play_code", {
 
 ---
 
-### 3. `stop_all`
+### 5. `stop_all`
 Immediately silence all sound (`CmdPeriod.run`) while keeping `scsynth` booted.
 
 ```typescript
@@ -158,7 +159,7 @@ await mcp.callTool("stop_all", {});
 
 ---
 
-### 4. `list_and_set_audio_device`
+### 6. `list_and_set_audio_device`
 List available output devices (`ServerOptions.outDevices`). Optionally switch device and reboot `scsynth`.
 
 ```typescript
@@ -171,7 +172,7 @@ await mcp.callTool("list_and_set_audio_device", { setDevice: "Headphones" });
 
 ---
 
-### 6. `export_wav`
+### 7. `export_wav`
 Render a self-contained pattern/score to a 24-bit `.wav` file using Non-Real-Time mode (`Score.recordNRT`).
 
 ```typescript
@@ -192,7 +193,7 @@ await mcp.callTool("export_wav", {
 
 ---
 
-### 6. `get_status`
+### 8. `get_status`
 Get server boot state, CPU load, active synths, loaded SynthDefs, audio device info.
 
 ```typescript
@@ -201,7 +202,16 @@ await mcp.callTool("get_status", {});
 
 ---
 
-### 7. `create_scd_file` ⭐ NEW
+### 9. `check_updates`
+Check npm registry for newer versions of `supercollider-headless-mcp`.
+
+```typescript
+await mcp.callTool("check_updates", { includePrerelease: false });
+```
+
+---
+
+### 10. `create_scd_file` ⭐ NEW
 Create a new `.scd` SuperCollider file in the workspace, optionally evaluating it live. Creates parent directories, ensures proper `( ... )` block wrapping.
 
 ```typescript
@@ -226,7 +236,7 @@ await mcp.callTool("create_scd_file", {
 
 ---
 
-### 8. `update_scd_file` ⭐ NEW
+### 11. `update_scd_file` ⭐ NEW
 Update an existing `.scd` file with full replacement **or** surgical search/replace patch. Re-evaluates in sclang with Pdef hot-swapping for seamless live updates.
 
 **Full replacement:**
@@ -273,7 +283,7 @@ await mcp.callTool("update_scd_file", {
 
 ---
 
-### 9. `play_scd_file` ⭐ NEW
+### 12. `play_scd_file` ⭐ NEW
 Play a `.scd` file from disk in the live sclang session. Supports **layering multiple files** (e.g., `synths.scd` + `drums.scd` + `melody.scd`) or stopping previous sound first.
 
 ```typescript
@@ -290,7 +300,7 @@ await mcp.callTool("play_scd_file", { filePath: "my-song/full-arrangement.scd", 
 
 ---
 
-### 10. `export_scd_to_wav` ⭐ NEW
+### 13. `export_scd_to_wav` ⭐ NEW
 Render **any** `.scd` file to WAV using robust dual-mode pipeline:
 1. **Fast NRT** (`Score.recordNRT`) for pattern-based code (Pdef, Pbind, Score)
 2. **Auto-fallback** to server disk recording for **arbitrary code** (Tdef, Ndef, Routine, granular, FX chains, live Synths)

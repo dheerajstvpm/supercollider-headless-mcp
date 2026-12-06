@@ -9,6 +9,7 @@ import {
   ErrorCode,
   McpError
 } from "@modelcontextprotocol/sdk/types.js";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { provisionRuntime, RuntimeInfo } from "./runtime/provisioner.js";
 import {
@@ -123,6 +124,15 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 - VERIFY ALL UGEN ARGS WITH inspect_sc_class BEFORE WRITING CODE
 `;
 
+const PKG_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")) as { version?: string };
+    return pkg.version ?? "0.1.11";
+  } catch {
+    return "0.1.11";
+  }
+})();
+
 class SuperColliderMCPServer {
   private server: Server;
   private runtime: RuntimeInfo | null = null;
@@ -132,7 +142,7 @@ class SuperColliderMCPServer {
     this.server = new Server(
       {
         name: "supercollider-headless-mcp",
-        version: "1.0.0"
+        version: PKG_VERSION
       },
       {
         capabilities: {
@@ -270,7 +280,13 @@ class SuperColliderMCPServer {
         if (error instanceof z.ZodError) {
           throw new McpError(ErrorCode.InvalidParams, `Invalid parameters: ${error.errors.map(e => e.message).join(", ")}`);
         }
-        throw error;
+        if (error instanceof McpError) {
+          throw error;
+        }
+        return {
+          isError: true,
+          content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }]
+        };
       }
     });
 
@@ -548,7 +564,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
     }
 
-    const result = await this.session.evaluate(args.code);
+    const result = await this.session.evaluate(args.code, args.timeout);
 
     return {
       content: [{
@@ -643,7 +659,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
 
   private async handleCheckUpdates(args: z.infer<typeof CHECK_UPDATES_SCHEMA>) {
     const packageName = "supercollider-headless-mcp";
-    const currentVersion = "0.1.6";
+    const currentVersion = PKG_VERSION;
 
     try {
       const url = `https://registry.npmjs.org/${packageName}/latest`;
@@ -768,6 +784,9 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   async run(): Promise<void> {
+    this.server.onclose = async () => {
+      await shutdownGlobalSession();
+    };
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
   }

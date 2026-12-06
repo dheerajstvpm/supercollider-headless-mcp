@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { join, resolve, dirname, extname, basename, relative } from "node:path";
+import { join, resolve, dirname, basename, relative, isAbsolute } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
-import { SCSession, getGlobalSession } from "../engine/scSession.js";
+import { SCSession, getGlobalSession, escapeSclangString, toSclangPath } from "../engine/scSession.js";
 
 const CREATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Relative to workspace or absolute .scd path"),
@@ -16,9 +16,12 @@ const UPDATE_SCD_FILE_SCHEMA = z.object({
   searchBlock: z.string().optional().describe("Code block to find for surgical patch"),
   replaceBlock: z.string().optional().describe("Replacement code block"),
   autoPlay: z.boolean().optional().default(true).describe("Re-evaluate in sclang after update")
-}).refine(data => data.updatedCode || (data.searchBlock && data.replaceBlock), {
-  message: "Either updatedCode or both searchBlock and replaceBlock must be provided"
-});
+}).refine(
+  data => data.updatedCode !== undefined || (data.searchBlock !== undefined && data.replaceBlock !== undefined),
+  {
+    message: "Either updatedCode or both searchBlock and replaceBlock must be provided"
+  }
+);
 
 const PLAY_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Path to .scd file to play"),
@@ -38,7 +41,7 @@ function getWorkspaceRoot(): string {
 }
 
 function resolveFilePath(filePath: string): string {
-  if (filePath.startsWith("/") || filePath.match(/^[A-Za-z]:/)) {
+  if (isAbsolute(filePath) || /^[A-Za-z]:/.test(filePath)) {
     return resolve(filePath);
   }
   return resolve(getWorkspaceRoot(), filePath);
@@ -75,8 +78,43 @@ async function ensureSession(): Promise<SCSession> {
   return session;
 }
 
+/**
+ * Prepare user .scd code for safe live playback by inserting `s.sync;` after
+ * `SynthDef(...).add;` when not already present, and wrapping in `s.waitForBoot`.
+ */
+function buildSafePlaybackCode(scdCode: string): string {
+  let prepared = scdCode;
+  if (/SynthDef\s*\(/.test(prepared) && !/s\.sync/.test(prepared)) {
+    prepared = prepared.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
+  }
+  const escaped = escapeSclangString(prepared);
+  return `
+var cond = Condition.new;
+var evalErr = nil;
+var evalRes = nil;
+s.waitForBoot({
+  var fn;
+  s.sync;
+  fn = "${escaped}".compile;
+  if (fn.isNil) {
+    evalErr = "Syntax error in .scd code";
+  } {
+    try {
+      evalRes = fn.value;
+      s.sync;
+    } { |e|
+      evalErr = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+    };
+  };
+  cond.unhang;
+});
+cond.hang;
+if (evalErr.notNil) { Error(evalErr).throw; };
+evalRes;
+`;
+}
+
 export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>) {
-  const session = await ensureSession();
   const filePath = ensureScdExtension(resolveFilePath(args.filePath));
   const workspaceRoot = getWorkspaceRoot();
   const relPath = relative(workspaceRoot, filePath);
@@ -95,7 +133,8 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
-    const result = await session.evaluate(args.code);
+    const session = await ensureSession();
+    const result = await session.evaluate(buildSafePlaybackCode(formattedCode));
     playResult = {
       output: result.output,
       error: result.error,
@@ -113,7 +152,6 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
 }
 
 export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>) {
-  const session = await ensureSession();
   const filePath = ensureScdExtension(resolveFilePath(args.filePath));
   const workspaceRoot = getWorkspaceRoot();
   const relPath = relative(workspaceRoot, filePath);
@@ -127,7 +165,7 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     newCode = formatScdCode(args.updatedCode);
   } else {
     const originalCode = readFileSync(filePath, "utf-8");
-    if (!args.searchBlock || !args.replaceBlock) {
+    if (args.searchBlock === undefined || args.replaceBlock === undefined) {
       throw new Error("searchBlock and replaceBlock are required when updatedCode is not provided");
     }
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
@@ -137,7 +175,8 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
-    const result = await session.evaluate(newCode);
+    const session = await ensureSession();
+    const result = await session.evaluate(buildSafePlaybackCode(newCode));
     playResult = {
       output: result.output,
       error: result.error,
@@ -170,7 +209,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
     await session.stopAll();
   }
 
-  const result = await session.evaluate(code);
+  const result = await session.evaluate(buildSafePlaybackCode(code));
 
   return {
     success: result.error === null,
@@ -200,7 +239,10 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     throw new Error(`Input .scd file not found: ${relPath}`);
   }
 
-  const scdCode = readFileSync(filePath, "utf-8");
+  let scdCode = readFileSync(filePath, "utf-8");
+  if (/SynthDef\s*\(/.test(scdCode) && !/s\.sync/.test(scdCode)) {
+    scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
+  }
 
   let outputWavPath = args.outputWavPath;
   if (!outputWavPath) {
@@ -216,106 +258,123 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     mkdirSync(outputDir, { recursive: true });
   }
 
+  const sclangWavPath = toSclangPath(outputWavPath);
+  const sclangOscPath = toSclangPath(join(outputDir, `${basename(outputWavPath, ".wav")}_nrt.osc`));
+  const escapedCode = escapeSclangString(scdCode);
   const sampleFormat = sampleFormatToSc(args.bitDepth || "int24");
   const duration = args.durationSeconds;
 
-  const nrtCode = `
-var filePath = "${outputWavPath.replace(/\\/g, "\\\\")}";
+  const exportScript = `
+var filePath = "${sclangWavPath}";
+var oscPath = "${sclangOscPath}";
 var sampleRate = ${args.sampleRate};
 var sampleFormat = "${sampleFormat}";
 var dur = ${duration};
+var cond = Condition.new;
+var nrtDone = false;
+var userFn, userResult = nil;
+var exportError = nil;
 
-(
-  // Try NRT first with Score.recordNRT for patterns that support it
-  var nrtSuccess = false;
-  var nrtError = nil;
-
-  fork {
+s.waitForBoot({
+  s.sync;
+  userFn = "${escapedCode}".compile;
+  if (userFn.isNil) {
+    exportError = "Syntax error in .scd file";
+    cond.unhang;
+  } {
+    // Attempt NRT only if the file appears to construct a Score object
     try {
-      var score = Score.new;
-      score.tempo_(1);
+      var peekCode = "${escapedCode}";
+      if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
+        userResult = userFn.value;
+        if (userResult.isKindOf(Score)) {
+          var nrtCond = Condition.new;
+          var opts = ServerOptions.new.numOutputBusChannels_(2).sampleRate_(sampleRate);
+          Score.recordNRT(
+            userResult.score,
+            oscPath,
+            filePath,
+            sampleRate: sampleRate,
+            headerFormat: "wav",
+            sampleFormat: sampleFormat,
+            options: opts,
+            duration: dur,
+            action: { nrtCond.unhang; }
+          );
+          nrtCond.hang;
+          if (File.exists(oscPath)) { File.delete(oscPath); };
+          if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
+            nrtDone = true;
+            "NRT_RENDER_SUCCESS".postln;
+          };
+        };
+      };
+    } { |e|
+      ("NRT_FAILED: " ++ e.errorString).postln;
+    };
 
-      // Evaluate the user's code to populate the score
-      // We wrap in a routine that records to score
-      var userCode = {
-${scdCode.split("\n").map(l => "        " + l).join("\n")}
+    if (nrtDone.not) {
+      // Universal timed server disk recording (works for SynthDef, Pdef, Tdef, Ndef, Routine, FX)
+      "FALLBACK_TO_SERVER_RECORDING".postln;
+      Pdef.all.do(_.stop);
+      s.defaultGroup.freeAll;
+      s.sync;
+
+      s.recHeaderFormat = "wav";
+      s.recSampleFormat = sampleFormat;
+      s.prepareForRecord(filePath);
+      s.sync;
+      s.record;
+      s.sync;
+
+      try {
+        userFn.value;
+        s.sync;
+      } { |e|
+        exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
       };
 
-      score.recordNRT(
-        outputFilePath: filePath,
-        sampleRate: sampleRate,
-        headerFormat: "wav",
-        sampleFormat: sampleFormat,
-        duration: dur,
-        action: {
-          userCode.value;
-          0.wait; // allow any immediate scheduling
-        }
-      );
-
-      nrtSuccess = true;
-      "NRT_RENDER_SUCCESS".postln;
-    } catch { |e|
-      nrtError = e;
-      "NRT_FAILED: ".post; e.postln;
-      // Fall through to server recording
+      dur.wait;
+      s.stopRecording;
+      Pdef.all.do(_.stop);
+      s.defaultGroup.freeAll;
+      0.5.wait;
+      s.sync;
+      "SERVER_RECORDING_COMPLETE".postln;
     };
-  };
 
-  // Wait for NRT attempt to complete or fail (max 5 seconds)
-  5.wait;
-
-  if (nrtSuccess.not) {
-    // Fallback: Real-time server disk recording
-    // This works for ANY sclang code including Tdef, Ndef, Routine, granular, FX chains
-    "FALLBACK_TO_SERVER_RECORDING".postln;
-
-    s.prepareForRecord;
-    s.recSampleFormat = ${sampleFormat === "int24" ? "SampleFormat.int24" : sampleFormat === "int16" ? "SampleFormat.int16" : "SampleFormat.float"};
-    s.record(filePath, headerFormat: "wav", sampleFormat: s.recSampleFormat, numChannels: 2);
-
-    // Execute user code in real time
-    {
-${scdCode.split("\n").map(l => "      " + l).join("\n")}
-    }.value;
-
-    // Wait for the specified duration
-    ${duration}.wait;
-
-    s.stopRecording;
-    "SERVER_RECORDING_COMPLETE".postln;
-  };
-
-  // Verify output
-  {
-    var f = File.new(filePath);
-    if (f.exists) {
-      var size = f.size;
-      "EXPORT_VERIFIED: ".post; filePath.post; " (".post; size.post; " bytes)".postln;
-      size.asString.postln;
-    } else {
+    if (File.exists(filePath)) {
+      ("EXPORT_VERIFIED: " ++ filePath ++ " (" ++ File.fileSize(filePath) ++ " bytes)").postln;
+    } {
       "EXPORT_FAILED: file not created".postln;
     };
-    f.close;
-  }.defer(${duration + 2});
+    cond.unhang;
+  };
+});
+cond.hang;
+if (exportError.notNil) { Error(exportError).throw; };
+filePath;
 `;
 
-  const result = await session.evaluate(nrtCode);
+  const timeoutMs = Math.max(60000, (duration + 30) * 1000);
+  const result = await session.evaluate(exportScript, timeoutMs);
 
-  // Wait a bit more for file to be written
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  // Brief pause to ensure OS file handle flush is visible to statSync
+  await new Promise(resolve => setTimeout(resolve, 300));
 
-  // Verify file exists
   let fileSize = 0;
   let verified = false;
   if (existsSync(outputWavPath)) {
     const stats = statSync(outputWavPath);
     fileSize = stats.size;
-    verified = fileSize > 44; // At least WAV header
+    verified = fileSize > 44; // Must exceed 44-byte WAV header
   }
 
   if (!verified) {
-    throw new Error(`Export failed: output file not created or empty at ${outputWavPath}`);
+    throw new Error(
+      `Export failed: output file not created or empty at ${outputWavPath}` +
+      (result.error ? ` (${result.error})` : "")
+    );
   }
 
   const relOutputPath = relative(workspaceRoot, outputWavPath);
@@ -378,7 +437,7 @@ export const SCD_FILE_TOOLS = [
   },
   {
     name: "export_scd_to_wav",
-    description: "Render any .scd file to WAV using robust dual-mode pipeline: 1) Fast NRT (Score.recordNRT) for patterns, 2) Automatic fallback to server disk recording for arbitrary code (Tdef, Ndef, Routine, granular, FX chains).",
+    description: "Render any .scd file to WAV using robust dual-mode pipeline: 1) Fast NRT (Score.recordNRT) for Score-based code, 2) Automatic fallback to timed server disk recording for arbitrary code (SynthDef, Pdef, Tdef, Ndef, Routine, granular, FX chains).",
     inputSchema: {
       type: "object",
       properties: {

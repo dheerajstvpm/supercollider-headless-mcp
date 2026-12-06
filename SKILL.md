@@ -239,4 +239,4 @@ await mcp.callTool("export_scd_to_wav", {
 
 ## Version
 
-This skill targets **supercollider-headless-mcp v0.1.9+**
+This skill targets **supercollider-headless-mcp v0.1.11+**

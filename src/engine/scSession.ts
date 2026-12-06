@@ -1,8 +1,10 @@
-import { spawn, ChildProcess, SpawnOptions } from "node:child_process";
+import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { provisionRuntime, RuntimeInfo } from "../runtime/provisioner.js";
+import { RuntimeInfo } from "../runtime/provisioner.js";
 
 export interface SessionOptions {
   sclangPath: string;
@@ -40,10 +42,28 @@ export interface EvaluationResult {
   marker: string;
 }
 
-const STARTUP_CODE = `
-// MCP SuperCollider Session - Headless Mode
-// Boot scsynth and load SynthDef library
+/** Escape a string for safe interpolation inside sclang double quotes. */
+export function escapeSclangString(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t");
+}
 
+/** Normalize a filesystem path to forward slashes and escape for sclang strings. */
+export function toSclangPath(filePath: string): string {
+  return escapeSclangString(filePath.replace(/\\/g, "/"));
+}
+
+function buildStartupCode(options: SessionOptions): string {
+  const sampleRateLine = options.sampleRate ? `s.options.sampleRate = ${options.sampleRate};` : "";
+  const blockSizeLine = options.blockSize ? `s.options.blockSize = ${options.blockSize};` : "";
+  const deviceLine = options.device ? `s.options.device = "${escapeSclangString(options.device)}";` : "";
+
+  return `
+// MCP SuperCollider Session - Headless Mode
 s = Server.default;
 s.options.numOutputBusChannels = 2;
 s.options.numInputBusChannels = 2;
@@ -53,9 +73,77 @@ s.options.memSize = 8192;
 s.options.maxNodes = 1024;
 s.options.maxSynthDefs = 1024;
 s.options.verbosity = 0;
+${sampleRateLine}
+${blockSizeLine}
+${deviceLine}
 
 ~mcpSessionId = "${randomUUID()}";
-~mcpBootTime = Date.now();
+~mcpBootTime = Main.elapsedTime;
+~mcpEvalCount = 0;
+
+~mcpToJson = { |val|
+  var esc = { |str|
+    var out = str.asString;
+    out = out.replace("\\\\", "\\\\\\\\");
+    out = out.replace("\\"", "\\\\\\"");
+    out = out.replace("\\r", "\\\\r");
+    out = out.replace("\\n", "\\\\n");
+    out = out.replace("\\t", "\\\\t");
+    out
+  };
+  case
+    { val.isNil } { "null" }
+    { val == true } { "true" }
+    { val == false } { "false" }
+    { val.isKindOf(SimpleNumber) } {
+      if (val.isNaN or: { val == inf } or: { val == -inf }) {
+        "\\"" ++ val.asString ++ "\\""
+      } {
+        val.asString
+      }
+    }
+    { val.isKindOf(String) or: { val.isKindOf(Symbol) } } {
+      "\\"" ++ esc.value(val) ++ "\\""
+    }
+    { val.isKindOf(Dictionary) } {
+      var pairs = Array.new;
+      val.keysValuesDo { |k, v|
+        pairs = pairs.add("\\"" ++ esc.value(k) ++ "\\":" ++ ~mcpToJson.value(v));
+      };
+      "{" ++ pairs.join(",") ++ "}"
+    }
+    { val.isKindOf(SequenceableCollection) } {
+      "[" ++ val.asArray.collect({ |item| ~mcpToJson.value(item) }).join(",") ++ "]"
+    }
+    { true } {
+      "\\"" ++ esc.value(val.asString) ++ "\\""
+    };
+};
+
+~mcpEval = { |codeStr, marker|
+  fork({
+    var fn, result = nil, error = nil;
+    ~mcpEvalCount = ~mcpEvalCount + 1;
+    ("MCP_START_" ++ marker).postln;
+    fn = codeStr.compile;
+    if (fn.isNil) {
+      error = "Syntax error in SuperCollider code";
+    } {
+      try {
+        if (s.serverRunning) { s.sync; };
+        result = fn.value;
+        if (s.serverRunning) { s.sync; };
+      } { |e|
+        error = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+      };
+    };
+    ("MCP_RESULT_" ++ marker ++ ":" ++ ~mcpToJson.value(result)).postln;
+    if (error.notNil) {
+      ("MCP_ERROR_" ++ marker ++ ":" ++ error.asString.replace("\\n", " ")).postln;
+    };
+    ("MCP_END_" ++ marker).postln;
+  }, AppClock);
+};
 
 s.waitForBoot({
   "SC Server booted at sample rate: ".post; s.sampleRate.postln;
@@ -68,7 +156,7 @@ s.waitForBoot({
     var env = Amplitude.ar(sig, dur, dur);
     var gain = (threshold / (env + 0.001)).min(1);
     var limited = sig * gain;
-    Out.ar(out, limited);
+    ReplaceOut.ar(out, limited);
   }).add;
 
   // Starter SynthDef Library
@@ -152,50 +240,43 @@ s.waitForBoot({
     Out.ar(out, Pan2.ar(sig, pan, amp * env));
   }).add;
 
-  // Insert master limiter on output bus
-  ~mcpLimiter = Synth(\\mcpLimiter, [\\out, 0, \\inBus, 0], s, \\addToTail);
-
-  "MCP SynthDef library loaded".postln;
-  ~mcpReady = true;
   s.sync;
-});
 
-~mcpEvalCount = 0;
-
-~mcpEval = { |code, marker|
-  ~mcpEvalCount = ~mcpEvalCount + 1;
-  var result, error;
-  var oldPost = { |...args| args.postln };
-  try {
-    result = interpret(code);
-    error = nil;
-  } catch { |e|
-    error = e.message;
-    result = nil;
+  ~mcpStartLimiter = {
+    ~mcpLimiter = Synth(\\mcpLimiter, [\\out, 0, \\inBus, 0], s, \\addToTail);
   };
-  marker.postln;
-  result.asCompileString.postln;
-  if (error.notNil) { ("ERROR: " ++ error).postln };
-};
+  ServerTree.add(~mcpStartLimiter, s);
+  ~mcpStartLimiter.value;
 
-~mcpPlayCode = { |code, marker|
   s.sync;
-  ~mcpEval.value(code, marker);
-  s.sync;
-};
-`
+  ~mcpReady = true;
+  "MCP SynthDef library loaded".postln;
+  "MCP_BOOT_COMPLETE".postln;
+});
+`;
+}
 
-const MARKER_PREFIX = "MCP_MARKER_";
+interface PendingEvaluation {
+  marker: string;
+  started: boolean;
+  outputLines: string[];
+  returnValue: unknown;
+  error: string | null;
+  resolve: (v: EvaluationResult) => void;
+  reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 export class SCSession extends EventEmitter {
   private sclang: ChildProcess | null = null;
   private runtime: RuntimeInfo;
   private options: SessionOptions;
-  private pendingEvaluations = new Map<string, { resolve: (v: EvaluationResult) => void; reject: (e: Error) => void }>();
+  private pendingEvaluations = new Map<string, PendingEvaluation>();
+  private activeMarker: string | null = null;
+  private evalQueue: Promise<unknown> = Promise.resolve();
   private buffer = "";
   private booted = false;
   private synthDefsLoaded = false;
-  private currentMarker = "";
   private evalCount = 0;
 
   constructor(runtime: RuntimeInfo, options: Partial<SessionOptions> = {}) {
@@ -212,14 +293,25 @@ export class SCSession extends EventEmitter {
     };
   }
 
+  getRuntime(): RuntimeInfo {
+    return this.runtime;
+  }
+
   async start(): Promise<void> {
     if (this.sclang) return;
 
+    const synthDefDir = join(homedir(), ".supercollider-mcp", "synthdefs");
+    if (!existsSync(synthDefDir)) {
+      mkdirSync(synthDefDir, { recursive: true });
+    }
+
     return new Promise((resolve, reject) => {
       const args = ["-i", "mcp"];
-      if (this.options.headless) args.push("-D", "-b", "none");
+      if (existsSync(join(this.runtime.scDir, "SCClassLibrary"))) {
+        args.push("-d", this.runtime.scDir);
+      }
 
-      const env = { ...process.env, SC_SYNTHDEF_DIR: join(this.runtime.scDir, "SCClassLibrary") };
+      const env = { ...process.env, SC_SYNTHDEF_DIR: synthDefDir };
 
       this.sclang = spawn(this.options.sclangPath, args, {
         env,
@@ -228,75 +320,133 @@ export class SCSession extends EventEmitter {
         windowsHide: true
       });
 
-      this.sclang.stdout?.on("data", (data: Buffer) => this.handleStdout(data));
-      this.sclang.stderr?.on("data", (data: Buffer) => this.handleStderr(data));
-      this.sclang.on("error", (err) => this.handleError(err));
-      this.sclang.on("exit", (code) => this.handleExit(code));
-
-      this.sendCode(STARTUP_CODE, "startup");
-
+      let startupSettled = false;
       const timeout = setTimeout(() => {
-        reject(new Error("sclang startup timeout"));
+        if (!startupSettled) {
+          startupSettled = true;
+          reject(new Error("sclang startup timeout"));
+        }
       }, 30000);
 
-      this.once("booted", () => {
-        clearTimeout(timeout);
-        this.booted = true;
-        resolve();
+      this.sclang.stdout?.on("data", (data: Buffer) => this.handleStdout(data));
+      this.sclang.stderr?.on("data", (data: Buffer) => this.handleStderr(data));
+      this.sclang.on("error", (err) => {
+        if (!startupSettled) {
+          startupSettled = true;
+          clearTimeout(timeout);
+          reject(err);
+        }
+        this.handleError(err);
       });
+      this.sclang.on("exit", (code) => {
+        if (!startupSettled) {
+          startupSettled = true;
+          clearTimeout(timeout);
+          reject(new Error(`sclang exited during startup with code ${code}`));
+        }
+        this.handleExit(code);
+      });
+
+      this.once("booted", () => {
+        if (!startupSettled) {
+          startupSettled = true;
+          clearTimeout(timeout);
+          this.booted = true;
+          resolve();
+        }
+      });
+
+      const startupCode = buildStartupCode(this.options);
+      this.sclang.stdin?.write(startupCode + "\n\x0c");
     });
   }
 
   private handleStdout(data: Buffer): void {
-    const text = data.toString("utf-8");
+    const text = data.toString("utf-8").replace(/\r\n/g, "\n");
     this.buffer += text;
 
     const lines = this.buffer.split("\n");
-    this.buffer = lines.pop() || "";
+    this.buffer = lines.pop() ?? "";
 
-    for (const line of lines) {
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
       const trimmed = line.trim();
 
-      if (trimmed.startsWith(MARKER_PREFIX)) {
-        const marker = trimmed;
+      if (trimmed.startsWith("MCP_START_")) {
+        const marker = trimmed.slice("MCP_START_".length);
         const pending = this.pendingEvaluations.get(marker);
         if (pending) {
-          const outputLines = this.buffer.split("\n");
-          const output = outputLines.slice(0, -1).join("\n");
-          this.buffer = outputLines[outputLines.length - 1] || "";
-
-          let returnValue: unknown = null;
-          let error: string | null = null;
-
-          const resultMatch = output.match(/^(.+)$/m);
-          if (resultMatch?.[1]) {
-            try {
-              returnValue = JSON.parse(resultMatch[1]);
-            } catch {
-              returnValue = resultMatch[1];
-            }
-          }
-
-          const errorMatch = output.match(/^ERROR: (.+)$/m);
-          if (errorMatch?.[1]) {
-            error = errorMatch[1];
-          }
-
-          pending.resolve({ output, error, returnValue, marker });
-          this.pendingEvaluations.delete(marker);
+          pending.started = true;
+          this.activeMarker = marker;
         }
         continue;
       }
 
-      if (trimmed.includes("MCP SynthDef library loaded") || trimmed.includes("~mcpReady = true")) {
+      if (trimmed.startsWith("MCP_RESULT_")) {
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx !== -1) {
+          const marker = trimmed.slice("MCP_RESULT_".length, colonIdx);
+          const jsonPart = trimmed.slice(colonIdx + 1);
+          const pending = this.pendingEvaluations.get(marker);
+          if (pending) {
+            try {
+              pending.returnValue = JSON.parse(jsonPart);
+            } catch {
+              pending.returnValue = jsonPart;
+            }
+            continue;
+          }
+        }
+      }
+
+      if (trimmed.startsWith("MCP_ERROR_")) {
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx !== -1) {
+          const marker = trimmed.slice("MCP_ERROR_".length, colonIdx);
+          const errPart = trimmed.slice(colonIdx + 1);
+          const pending = this.pendingEvaluations.get(marker);
+          if (pending) {
+            pending.error = errPart;
+            continue;
+          }
+        }
+      }
+
+      if (trimmed.startsWith("MCP_END_")) {
+        const marker = trimmed.slice("MCP_END_".length);
+        const pending = this.pendingEvaluations.get(marker);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingEvaluations.delete(marker);
+          if (this.activeMarker === marker) {
+            this.activeMarker = null;
+          }
+          pending.resolve({
+            output: pending.outputLines.join("\n"),
+            error: pending.error,
+            returnValue: pending.returnValue,
+            marker
+          });
+        }
+        continue;
+      }
+
+      if (this.activeMarker) {
+        const active = this.pendingEvaluations.get(this.activeMarker);
+        if (active && active.started) {
+          active.outputLines.push(line);
+        }
+      }
+
+      if (trimmed.includes("MCP SynthDef library loaded")) {
         this.synthDefsLoaded = true;
       }
 
-      if (trimmed.includes("SC Server booted") && !this.booted) {
+      if (trimmed === "MCP_BOOT_COMPLETE" && !this.booted) {
         this.emit("booted");
       }
 
-      if (trimmed && !trimmed.startsWith("MCP_MARKER_")) {
+      if (trimmed && !trimmed.startsWith("MCP_")) {
         this.emit("log", trimmed);
       }
     }
@@ -314,69 +464,74 @@ export class SCSession extends EventEmitter {
   private handleExit(code: number | null): void {
     this.sclang = null;
     this.booted = false;
+    this.activeMarker = null;
     this.emit("exit", code);
 
     for (const [, pending] of this.pendingEvaluations) {
+      clearTimeout(pending.timer);
       pending.reject(new Error(`sclang exited with code ${code}`));
     }
     this.pendingEvaluations.clear();
   }
 
-  private sendCode(code: string, markerSuffix: string): void {
-    if (!this.sclang?.stdin?.writable) {
-      throw new Error("sclang not running");
-    }
-
-    const marker = `${MARKER_PREFIX}${markerSuffix}_${Date.now()}_${++this.evalCount}`;
-    this.currentMarker = marker;
-
-    const wrappedCode = `
-~mcpPlayCode.value({
-${code.split("\n").map(l => "  " + l).join("\n")}
-}, "${marker}");
-`;
-
-    this.sclang.stdin.write(wrappedCode);
+  evaluate(code: string, timeoutMs: number = 60000): Promise<EvaluationResult> {
+    const run = this.evalQueue.then(() => this.runEvaluation(code, timeoutMs));
+    this.evalQueue = run.catch(() => {});
+    return run;
   }
 
-  async evaluate(code: string): Promise<EvaluationResult> {
-    if (!this.booted) throw new Error("Session not booted");
+  private runEvaluation(code: string, timeoutMs: number): Promise<EvaluationResult> {
+    if (!this.booted || !this.sclang?.stdin?.writable) {
+      return Promise.reject(new Error("Session not booted"));
+    }
 
-    const marker = `${MARKER_PREFIX}eval_${Date.now()}_${++this.evalCount}`;
+    const marker = `eval_${Date.now()}_${++this.evalCount}`;
 
     return new Promise((resolve, reject) => {
-      this.pendingEvaluations.set(marker, { resolve, reject });
-      this.sendCode(code, `eval_${this.evalCount}`);
-
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pendingEvaluations.has(marker)) {
           this.pendingEvaluations.delete(marker);
+          if (this.activeMarker === marker) {
+            this.activeMarker = null;
+          }
           reject(new Error("Evaluation timeout"));
         }
-      }, 60000);
+      }, timeoutMs);
+
+      this.pendingEvaluations.set(marker, {
+        marker,
+        started: false,
+        outputLines: [],
+        returnValue: null,
+        error: null,
+        resolve,
+        reject,
+        timer
+      });
+
+      const escapedCode = escapeSclangString(code);
+      const command = `~mcpEval.value("${escapedCode}", "${marker}");\n\x0c`;
+      this.sclang!.stdin!.write(command);
     });
   }
 
   async stopAll(): Promise<void> {
-    await this.evaluate("CmdPeriod.run; ~mcpLimiter.set(\\gate, 0);");
+    await this.evaluate("CmdPeriod.run; Pdef.all.do(_.stop);");
   }
 
   async getStatus(): Promise<ServerStatus> {
     const result = await this.evaluate(`
       (
-        var status = (
-          booted: s.isRunning,
-          sampleRate: s.sampleRate,
-          blockSize: s.options.blockSize,
-          numSynths: s.serverMeter?.peakCPU ?? 0,
-          cpuPercent: s.serverMeter?.avgCPU ?? 0,
-          peakCpuPercent: s.serverMeter?.peakCPU ?? 0,
-          avgCpuPercent: s.serverMeter?.avgCPU ?? 0,
-          loadedSynthDefs: SynthDescLib.global.keys.collect(_.asString).sort,
-          audioDevice: s.options.device.asString,
-          outputBusChannels: s.options.numOutputBusChannels
-        );
-        status.asJSON
+        booted: s.serverRunning,
+        sampleRate: s.sampleRate,
+        blockSize: s.options.blockSize,
+        numSynths: s.numSynths,
+        cpuPercent: s.avgCPU,
+        peakCpuPercent: s.peakCPU,
+        avgCpuPercent: s.avgCPU,
+        loadedSynthDefs: SynthDescLib.global.synthDescs.keys.asArray.collect(_.asString).sort,
+        audioDevice: (s.options.device ? "default").asString,
+        outputBusChannels: s.options.numOutputBusChannels
       )
     `);
 
@@ -386,7 +541,7 @@ ${code.split("\n").map(l => "  " + l).join("\n")}
 
   async listAudioDevices(): Promise<string[]> {
     const result = await this.evaluate(`
-      ServerOptions.outDevices.collect(_.asString).asJSON
+      ServerOptions.outDevices.collect(_.asString)
     `);
 
     if (result.error) throw new Error(result.error);
@@ -394,28 +549,46 @@ ${code.split("\n").map(l => "  " + l).join("\n")}
   }
 
   async setAudioDevice(deviceName: string): Promise<void> {
-    await this.evaluate(`
-      s.options.device = "${deviceName}".deviceIndex;
-      s.reboot;
-      s.waitForBoot;
+    const escaped = escapeSclangString(deviceName);
+    const result = await this.evaluate(`
+      var cond = Condition.new;
+      s.options.device = "${escaped}";
+      s.reboot({
+        s.sync;
+        cond.unhang;
+      });
+      cond.hang;
     `);
+    if (result.error) throw new Error(result.error);
   }
 
   async exportWav(code: string, outputPath: string, duration: number = 30, sampleRate: number = 48000): Promise<string> {
-    const nrtCode = `
-      Score.recordNRT(
-        outputFilePath: "${outputPath}",
-        sampleRate: ${sampleRate},
-        headerFormat: "wav",
-        sampleFormat: "int24",
-        duration: ${duration},
-        action: {
-${code.split("\n").map(l => "          " + l).join("\n")}
-        }
-      );
+    const sclangPath = toSclangPath(outputPath);
+    const escapedCode = escapeSclangString(code);
+    const renderCode = `
+      var filePath = "${sclangPath}";
+      var userFn;
+      s.recHeaderFormat = "wav";
+      s.recSampleFormat = "int24";
+      s.prepareForRecord(filePath);
+      s.sync;
+      s.record;
+      s.sync;
+      userFn = "${escapedCode}".compile;
+      if (userFn.isNil) { Error("Syntax error in export code").throw; };
+      userFn.value;
+      s.sync;
+      ${duration}.wait;
+      s.stopRecording;
+      Pdef.all.do(_.stop);
+      s.defaultGroup.freeAll;
+      0.5.wait;
+      s.sync;
+      filePath;
     `;
 
-    const result = await this.evaluate(nrtCode);
+    const timeoutMs = Math.max(60000, (duration + 30) * 1000);
+    const result = await this.evaluate(renderCode, timeoutMs);
     if (result.error) throw new Error(result.error);
     return outputPath;
   }
@@ -426,10 +599,29 @@ ${code.split("\n").map(l => "          " + l).join("\n")}
 
   async shutdown(): Promise<void> {
     if (this.sclang) {
-      this.sclang.kill("SIGTERM");
-      await new Promise(resolve => setTimeout(resolve, 500));
-      if (this.sclang && !this.sclang.killed) {
-        this.sclang.kill("SIGKILL");
+      const proc = this.sclang;
+      try {
+        if (proc.stdin?.writable) {
+          proc.stdin.write("s.quit; 0.exit;\n\x0c");
+        }
+      } catch {
+        // ignore
+      }
+      await new Promise(resolve => setTimeout(resolve, 600));
+      if (!proc.killed) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (!proc.killed) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
       }
       this.sclang = null;
       this.booted = false;

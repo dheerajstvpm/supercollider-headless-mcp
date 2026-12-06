@@ -2,7 +2,7 @@
 import { homedir } from "node:os";
 import { join, resolve, basename, dirname } from "node:path";
 import { existsSync, mkdirSync, rmSync, cpSync, readdirSync, statSync } from "node:fs";
-import { execSync, spawn } from "node:child_process";
+import { execSync } from "node:child_process";
 import { platform, arch } from "node:process";
 
 function getPlatform(): string {
@@ -12,10 +12,6 @@ function getPlatform(): string {
 function getArch(): string {
   return arch;
 }
-import { fileURLToPath } from "node:url";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
 
 export interface RuntimeInfo {
   sclangPath: string;
@@ -57,13 +53,13 @@ async function fetchLatestRelease(): Promise<{ tag_name: string; assets: Array<{
   return data;
 }
 
-function findAssetUrl(assets: Array<{ name: string; browser_download_url: string }>, platform: string, arch: string): string | null {
+function findAssetUrl(assets: Array<{ name: string; browser_download_url: string }>, plt: string, archName: string): string | null {
   const patterns: Record<string, RegExp> = {
     windows: new RegExp(`SuperCollider-.*-win64.*\\.zip$`, "i"),
-    macos: new RegExp(`SuperCollider-.*-${arch}.*\\.dmg$`, "i"),
-    linux: new RegExp(`SuperCollider-.*-${arch}.*\\.tar\\.(xz|gz)$`, "i"),
+    macos: new RegExp(`SuperCollider-.*-${archName}.*\\.dmg$`, "i"),
+    linux: new RegExp(`SuperCollider-.*-${archName}.*\\.tar\\.(xz|gz)$`, "i"),
   };
-  const pattern = patterns[platform];
+  const pattern = patterns[plt];
   if (!pattern) return null;
   const asset = assets.find(a => pattern.test(a.name));
   return asset?.browser_download_url ?? null;
@@ -77,8 +73,8 @@ async function downloadFile(url: string, dest: string): Promise<void> {
   await fs.writeFile(dest, Buffer.from(arrayBuffer));
 }
 
-async function extractArchive(archivePath: string, destDir: string, platform: string): Promise<void> {
-  switch (platform) {
+async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
+  switch (plt) {
     case "windows": {
       const psScript = `
         Expand-Archive -LiteralPath "${archivePath}" -DestinationPath "${destDir}" -Force
@@ -111,6 +107,11 @@ async function extractArchive(archivePath: string, destDir: string, platform: st
   }
 }
 
+function matchPattern(name: string, pattern: string): boolean {
+  const regex = pattern.replace(/\./g, "\\.").replace(/\*/g, ".*");
+  return new RegExp(`^${regex}$`).test(name);
+}
+
 function pruneBloat(scDir: string): void {
   const toRemove = [
     "scide*", "translations", "qt-*", "qml*",
@@ -121,6 +122,11 @@ function pruneBloat(scDir: string): void {
   // NOTE: HelpSource/ is PRESERVED for SCDoc documentation lookups (.schelp files)
   for (const pattern of toRemove) {
     try {
+      if (pattern.includes("/")) {
+        const fullPath = join(scDir, ...pattern.split("/"));
+        if (existsSync(fullPath)) rmSync(fullPath, { recursive: true, force: true });
+        continue;
+      }
       const items = readdirSync(scDir);
       for (const item of items) {
         if (matchPattern(item, pattern)) {
@@ -134,31 +140,53 @@ function pruneBloat(scDir: string): void {
   }
 }
 
-function matchPattern(name: string, pattern: string): boolean {
-  const regex = pattern.replace(/\*/g, ".*");
-  return new RegExp(`^${regex}$`).test(name);
-}
+function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string; resolvedDir: string } | null {
+  const plt = process.platform;
+  const candidateDirs: string[] = [];
 
-function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string } | null {
-  const platform = process.platform;
-  let sclangPath = "";
-  let scsynthPath = "";
-
-  if (platform === "win32") {
-    const binDir = join(scDir, "bin");
-    if (existsSync(join(binDir, "sclang.exe"))) sclangPath = join(binDir, "sclang.exe");
-    if (existsSync(join(binDir, "scsynth.exe"))) scsynthPath = join(binDir, "scsynth.exe");
-  } else if (platform === "darwin") {
-    const appDir = join(scDir, "SuperCollider.app", "Contents", "MacOS");
-    if (existsSync(join(appDir, "sclang"))) sclangPath = join(appDir, "sclang");
-    if (existsSync(join(appDir, "scsynth"))) scsynthPath = join(appDir, "scsynth");
+  if (plt === "win32") {
+    candidateDirs.push(scDir, join(scDir, "bin"));
+    // Also check one level deep if archive extracted into SuperCollider-* subfolder
+    try {
+      for (const entry of readdirSync(scDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^SuperCollider/i.test(entry.name)) {
+          candidateDirs.push(join(scDir, entry.name), join(scDir, entry.name, "bin"));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    for (const dir of candidateDirs) {
+      const sclangPath = join(dir, "sclang.exe");
+      const scsynthPath = join(dir, "scsynth.exe");
+      if (existsSync(sclangPath) && existsSync(scsynthPath)) {
+        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: dir === join(scDir, "bin") ? scDir : dir };
+      }
+    }
+  } else if (plt === "darwin") {
+    candidateDirs.push(
+      join(scDir, "SuperCollider.app", "Contents", "MacOS"),
+      join(scDir, "Contents", "MacOS"),
+      scDir
+    );
+    for (const dir of candidateDirs) {
+      const sclangPath = join(dir, "sclang");
+      const scsynthPath = join(dir, "scsynth");
+      if (existsSync(sclangPath) && existsSync(scsynthPath)) {
+        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: scDir };
+      }
+    }
   } else {
-    const binDir = join(scDir, "bin");
-    if (existsSync(join(binDir, "sclang"))) sclangPath = join(binDir, "sclang");
-    if (existsSync(join(binDir, "scsynth"))) scsynthPath = join(binDir, "scsynth");
+    candidateDirs.push(join(scDir, "bin"), scDir);
+    for (const dir of candidateDirs) {
+      const sclangPath = join(dir, "sclang");
+      const scsynthPath = join(dir, "scsynth");
+      if (existsSync(sclangPath) && existsSync(scsynthPath)) {
+        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: dir === join(scDir, "bin") ? scDir : dir };
+      }
+    }
   }
 
-  if (sclangPath && scsynthPath) return { sclang: sclangPath, scsynth: scsynthPath };
   return null;
 }
 
@@ -171,41 +199,78 @@ function getVersion(sclangPath: string): string {
   }
 }
 
-function checkSystemInstallations(): RuntimeInfo | null {
-  const platform = process.platform;
-  const paths: string[] = [];
+function resolveEnvRuntime(envPath: string): RuntimeInfo | null {
+  if (!existsSync(envPath)) return null;
+  const stat = statSync(envPath);
+  const candidates = stat.isDirectory()
+    ? [envPath]
+    : [dirname(envPath), dirname(dirname(envPath))];
 
-  if (platform === "win32") {
-    const programFiles = process.env["ProgramFiles"] || "C:\\Program Files";
-    const localAppData = process.env["LOCALAPPDATA"] || "";
-    paths.push(
-      join(programFiles, "SuperCollider", "bin", "sclang.exe"),
-      join(programFiles, "SuperCollider-3.*", "bin", "sclang.exe"),
-      localAppData ? join(localAppData, "SuperCollider", "bin", "sclang.exe") : "",
-      localAppData ? join(localAppData, "SuperCollider-3.*", "bin", "sclang.exe") : ""
-    );
-  } else if (platform === "darwin") {
-    paths.push(
-      "/Applications/SuperCollider.app/Contents/MacOS/sclang",
-      "/Applications/SuperCollider-*.app/Contents/MacOS/sclang"
-    );
+  for (const dir of candidates) {
+    const found = findSCLangAndSCSynth(dir);
+    if (found) {
+      return {
+        sclangPath: found.sclang,
+        scsynthPath: found.scsynth,
+        scDir: found.resolvedDir,
+        version: getVersion(found.sclang),
+        isManaged: false
+      };
+    }
+  }
+  return null;
+}
+
+function checkSystemInstallations(): RuntimeInfo | null {
+  const plt = process.platform;
+  const candidateDirs: string[] = [];
+
+  if (plt === "win32") {
+    const roots = [
+      process.env["ProgramFiles"] || "C:\\Program Files",
+      process.env["ProgramFiles(x86)"],
+      process.env["LOCALAPPDATA"]
+    ].filter((r): r is string => Boolean(r));
+
+    for (const root of roots) {
+      if (!existsSync(root)) continue;
+      candidateDirs.push(join(root, "SuperCollider"));
+      try {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory() && /^SuperCollider/i.test(entry.name)) {
+            candidateDirs.push(join(root, entry.name));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } else if (plt === "darwin") {
+    candidateDirs.push("/Applications");
+    try {
+      for (const entry of readdirSync("/Applications", { withFileTypes: true })) {
+        if (entry.isDirectory() && /^SuperCollider.*\.app$/i.test(entry.name)) {
+          candidateDirs.push(join("/Applications", entry.name));
+        }
+      }
+    } catch {
+      // ignore
+    }
   } else {
-    paths.push("/usr/bin/sclang", "/usr/local/bin/sclang", "/opt/supercollider/bin/sclang");
+    candidateDirs.push("/usr", "/usr/local", "/opt/supercollider");
   }
 
-  for (const p of paths) {
-    if (p && existsSync(p)) {
-      const scDir = dirname(dirname(p));
-      const found = findSCLangAndSCSynth(scDir);
-      if (found) {
-        return {
-          sclangPath: found.sclang,
-          scsynthPath: found.scsynth,
-          scDir,
-          version: getVersion(found.sclang),
-          isManaged: false
-        };
-      }
+  for (const dir of candidateDirs) {
+    if (!existsSync(dir)) continue;
+    const found = findSCLangAndSCSynth(dir);
+    if (found) {
+      return {
+        sclangPath: found.sclang,
+        scsynthPath: found.scsynth,
+        scDir: found.resolvedDir,
+        version: getVersion(found.sclang),
+        isManaged: false
+      };
     }
   }
 
@@ -213,7 +278,7 @@ function checkSystemInstallations(): RuntimeInfo | null {
 }
 
 export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
-  const { platform: plt, ext, extractor } = getPlatformInfo();
+  const { platform: plt } = getPlatformInfo();
   const archName = getArchName();
   const runtimeDir = join(RUNTIME_BASE, `supercollider-${plt}-${archName}`);
 
@@ -223,7 +288,7 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
       return {
         sclangPath: found.sclang,
         scsynthPath: found.scsynth,
-        scDir: runtimeDir,
+        scDir: found.resolvedDir,
         version: getVersion(found.sclang),
         isManaged: true
       };
@@ -231,17 +296,9 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
   }
 
   const envPath = process.env["SUPERCOLLIDER_PATH"];
-  if (envPath && existsSync(envPath)) {
-    const found = findSCLangAndSCSynth(dirname(envPath));
-    if (found) {
-      return {
-        sclangPath: found.sclang,
-        scsynthPath: found.scsynth,
-        scDir: dirname(envPath),
-        version: getVersion(found.sclang),
-        isManaged: false
-      };
-    }
+  if (envPath && !force) {
+    const envRuntime = resolveEnvRuntime(envPath);
+    if (envRuntime) return envRuntime;
   }
 
   const system = checkSystemInstallations();
@@ -259,38 +316,20 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
 
   await downloadFile(assetUrl, archivePath);
   await extractArchive(archivePath, runtimeDir, plt);
-
-  if (getPlatform() === "darwin") {
-    const appDir = join(runtimeDir, "SuperCollider.app");
-    if (existsSync(appDir)) {
-      const contents = join(appDir, "Contents");
-      const macosDir = join(contents, "MacOS");
-      if (existsSync(macosDir)) {
-        const sclang = join(macosDir, "sclang");
-        const scsynth = join(macosDir, "scsynth");
-        if (existsSync(sclang) && existsSync(scsynth)) {
-          pruneBloat(runtimeDir);
-          return {
-            sclangPath: sclang,
-            scsynthPath: scsynth,
-            scDir: runtimeDir,
-            version: getVersion(sclang),
-            isManaged: true
-          };
-        }
-      }
-    }
-  }
+  rmSync(archivePath, { force: true });
 
   const found = findSCLangAndSCSynth(runtimeDir);
   if (!found) throw new Error("Failed to locate sclang/scsynth after extraction");
 
-  pruneBloat(runtimeDir);
+  pruneBloat(found.resolvedDir);
+  if (found.resolvedDir !== runtimeDir) {
+    pruneBloat(runtimeDir);
+  }
 
   return {
     sclangPath: found.sclang,
     scsynthPath: found.scsynth,
-    scDir: runtimeDir,
+    scDir: found.resolvedDir,
     version: getVersion(found.sclang),
     isManaged: true
   };
@@ -300,16 +339,57 @@ export function getRuntimeDir(): string {
   return RUNTIME_BASE;
 }
 
-export function getHelpSourceDir(): string {
+function findHelpSourceInDir(baseDir: string): string | null {
+  const candidates = [
+    join(baseDir, "HelpSource"),
+    join(baseDir, "SuperCollider.app", "Contents", "Resources", "HelpSource"),
+    join(baseDir, "Contents", "Resources", "HelpSource"),
+    join(baseDir, "share", "SuperCollider", "HelpSource"),
+    join(dirname(baseDir), "share", "SuperCollider", "HelpSource")
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function getHelpSourceDir(preferredScDir?: string): string {
   const { platform: plt } = getPlatformInfo();
   const archName = getArchName();
-  const runtimeDir = join(RUNTIME_BASE, `supercollider-${plt}-${archName}`);
+  const managedRuntimeDir = join(RUNTIME_BASE, `supercollider-${plt}-${archName}`);
 
-  if (plt === "macos") {
-    return join(runtimeDir, "SuperCollider.app", "Contents", "Resources", "HelpSource");
-  } else if (plt === "windows") {
-    return join(runtimeDir, "HelpSource");
-  } else {
-    return join(runtimeDir, "HelpSource");
+  // 1. Check explicitly provided runtime directory first
+  if (preferredScDir) {
+    const found = findHelpSourceInDir(preferredScDir);
+    if (found) return found;
   }
+
+  // 2. Check managed runtime directory
+  if (existsSync(managedRuntimeDir)) {
+    const managedFound = findHelpSourceInDir(managedRuntimeDir);
+    if (managedFound) return managedFound;
+  }
+
+  // 3. Check SUPERCOLLIDER_PATH environment override
+  const envPath = process.env["SUPERCOLLIDER_PATH"];
+  if (envPath) {
+    const envRuntime = resolveEnvRuntime(envPath);
+    if (envRuntime) {
+      const envFound = findHelpSourceInDir(envRuntime.scDir);
+      if (envFound) return envFound;
+    }
+  }
+
+  // 4. Check pre-existing system SuperCollider installations
+  const system = checkSystemInstallations();
+  if (system) {
+    const sysFound = findHelpSourceInDir(system.scDir);
+    if (sysFound) return sysFound;
+  }
+
+  // 5. Fallback to standard Linux/macOS/managed locations
+  if (plt === "macos") {
+    return join(managedRuntimeDir, "SuperCollider.app", "Contents", "Resources", "HelpSource");
+  }
+  return join(managedRuntimeDir, "HelpSource");
 }
