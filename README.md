@@ -5,17 +5,7 @@
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![Status: Active Development](https://img.shields.io/badge/status-active%20development-orange.svg)](https://github.com/dheerajstvpm/supercollider-headless-mcp)
 
-> ⚠️ **Active Development** — This project is under active development. APIs may change between versions. Use in production at your own risk.
-
 An **Model Context Protocol (MCP) server** that gives any MCP-compatible LLM unrestricted access to **SuperCollider** audio synthesis (`scsynth`) and algorithmic composition (`sclang`) — **zero manual installation required**.
-
-## 🆕 v0.1.11 Highlights
-
-- **`inspect_sc_class`** — Compiler reflection: exact class hierarchy, all class/instance methods with argument names & defaults (`prototypeFrame`)
-- **`lookup_sc_docs`** — Official `.schelp` documentation parsed to clean Markdown with runnable examples
-- **`HelpSource/` preserved** in headless runtime for offline SCDoc lookups
-- **File-First `.scd` Tools** — `create_scd_file`, `update_scd_file`, `play_scd_file`, and universal `export_scd_to_wav`
-- **Portable `SKILL.md`** — drop into any project for structured composition workflows (Claude Code, Copilot, Cursor, Cline)
 
 ## 🚀 One-Command Installation
 
@@ -34,7 +24,7 @@ That's it. The server automatically:
 
 | Client | Configuration |
 |--------|---------------|
-| **Claude Code** | `claude mcp add supercollider -- npx -y supercollider-headless-mcp` |
+| **Claude Code** | `claude mcp add supercollider -- npx -y supercollider-headless-mcp@latest` |
 | **VS Code (Copilot)** | Add to `.vscode/mcp.json` (see below) |
 | **Cursor** | Settings → MCP → Add server |
 | **Cline** | Settings → MCP Servers → Add |
