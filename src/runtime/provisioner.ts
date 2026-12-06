@@ -2,7 +2,7 @@
 import { homedir } from "node:os";
 import { join, resolve, basename, dirname } from "node:path";
 import { existsSync, mkdirSync, rmSync, cpSync, readdirSync, statSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import { platform, arch } from "node:process";
 
 function getPlatform(): string {
@@ -76,10 +76,18 @@ async function downloadFile(url: string, dest: string): Promise<void> {
 async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
   switch (plt) {
     case "windows": {
-      const psScript = `
-        Expand-Archive -LiteralPath "${archivePath}" -DestinationPath "${destDir}" -Force
-      `;
-      execSync(`powershell -NoProfile -Command "${psScript}"`, { stdio: "ignore" });
+      const escapedArchive = archivePath.replace(/'/g, "''");
+      const escapedDest = destDir.replace(/'/g, "''");
+      execFileSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Expand-Archive -LiteralPath '${escapedArchive}' -DestinationPath '${escapedDest}' -Force`
+        ],
+        { stdio: "pipe" }
+      );
       break;
     }
     case "macos": {

@@ -454,11 +454,19 @@ export class SCSession extends EventEmitter {
 
   private handleStderr(data: Buffer): void {
     const text = data.toString("utf-8");
-    this.emit("error", text);
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", text);
+    } else {
+      this.emit("log", `[stderr] ${text.trimEnd()}`);
+    }
   }
 
   private handleError(err: Error): void {
-    this.emit("error", err.message);
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", err.message);
+    } else {
+      this.emit("log", `[error] ${err.message}`);
+    }
   }
 
   private handleExit(code: number | null): void {
