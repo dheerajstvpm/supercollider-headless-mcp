@@ -1,6 +1,6 @@
 {
   "name": "supercollider-headless-mcp",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "MCP server for SuperCollider audio synthesis and algorithmic composition",
   "type": "module",
   "main": "dist/index.js",
