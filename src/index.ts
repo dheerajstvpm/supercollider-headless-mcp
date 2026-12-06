@@ -33,6 +33,11 @@ import {
   SC_DOCS_TOOLS,
   SC_DOCS_SCHEMAS
 } from "./tools/scDocs.js";
+import {
+  addSkillFile,
+  SKILL_FILE_TOOLS,
+  SKILL_FILE_SCHEMAS
+} from "./tools/skillFile.js";
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
@@ -72,6 +77,7 @@ const CREATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.CREATE_SCD_FILE_SCHEMA;
 const UPDATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.UPDATE_SCD_FILE_SCHEMA;
 const PLAY_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.PLAY_SCD_FILE_SCHEMA;
 const EXPORT_SCD_TO_WAV_SCHEMA = SCD_FILE_SCHEMAS.EXPORT_SCD_TO_WAV_SCHEMA;
+const ADD_SKILL_FILE_SCHEMA = SKILL_FILE_SCHEMAS.ADD_SKILL_FILE_SCHEMA;
 
 const SERVER_INSTRUCTIONS = `
 SuperCollider Headless MCP Server — File-First Music Workflow
@@ -238,7 +244,8 @@ class SuperColliderMCPServer {
           }
         },
         ...SC_DOCS_TOOLS,
-        ...SCD_FILE_TOOLS
+        ...SCD_FILE_TOOLS,
+        ...SKILL_FILE_TOOLS
       ]
     }));
 
@@ -273,6 +280,8 @@ class SuperColliderMCPServer {
             return await this.handlePlayScdFile(PLAY_SCD_FILE_SCHEMA.parse(args));
           case "export_scd_to_wav":
             return await this.handleExportScdToWav(EXPORT_SCD_TO_WAV_SCHEMA.parse(args));
+          case "add_skill_file":
+            return await this.handleAddSkillFile(ADD_SKILL_FILE_SCHEMA.parse(args));
           default:
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
@@ -322,6 +331,23 @@ class SuperColliderMCPServer {
             { name: "bpm", description: "Tempo in BPM", required: false },
             { name: "key", description: "Musical key (e.g., C major, D minor)", required: false }
           ]
+        },
+        {
+          name: "setup_and_status",
+          description: "Provision/boot the headless SuperCollider engine and report detailed server status",
+          arguments: [
+            { name: "device", description: "Audio output device name or index (optional)", required: false },
+            { name: "sampleRate", description: "Sample rate in Hz, e.g. 48000 (optional)", required: false },
+            { name: "forceReprovision", description: "Set to 'true' to force re-downloading SuperCollider runtime (optional)", required: false }
+          ]
+        },
+        {
+          name: "add_skill",
+          description: "Add the SuperCollider Headless MCP SKILL.md guide to the current project root",
+          arguments: [
+            { name: "projectDir", description: "Target project directory or path (defaults to current workspace root)", required: false },
+            { name: "overwrite", description: "Set to 'true' to overwrite an existing SKILL.md", required: false }
+          ]
         }
       ]
     }));
@@ -336,6 +362,10 @@ class SuperColliderMCPServer {
           return this.getDesignSynthPrompt(args);
         case "create_song_project":
           return this.getCreateSongProjectPrompt(args);
+        case "setup_and_status":
+          return this.getSetupAndStatusPrompt(args);
+        case "add_skill":
+          return this.getAddSkillPrompt(args);
         default:
           throw new McpError(ErrorCode.MethodNotFound, `Unknown prompt: ${name}`);
       }
@@ -525,6 +555,71 @@ ${projectName}/
 - Or use Pseq for section-based arrangement
 
 Generate all three files as separate create_scd_file calls. Start with 01_synths.scd.`,
+          }
+        }
+      ]
+    };
+  }
+
+  private getSetupAndStatusPrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
+    const device = args?.[ "device" ];
+    const sampleRate = args?.[ "sampleRate" ];
+    const forceReprovision = args?.[ "forceReprovision" ] === "true";
+
+    const setupParams: string[] = [];
+    if (forceReprovision) setupParams.push("forceReprovision: true");
+    if (sampleRate) {
+      const parsed = Number(sampleRate);
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        setupParams.push(`sampleRate: ${parsed}`);
+      }
+    }
+    if (device) setupParams.push(`device: ${JSON.stringify(device)}`);
+
+    const paramsHint = setupParams.length > 0 ? ` with { ${setupParams.join(", ")} }` : "";
+
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Initialize the SuperCollider Headless MCP engine and verify its status:
+
+1. Call \`setup_engine\`${paramsHint}.
+2. Call \`get_status\` immediately after to inspect the live server state.
+3. Summarize the results concisely for the user:
+   - SuperCollider version and runtime path (managed vs system/env)
+   - Boot state, CPU load, and active synth count
+   - Sample rate, block size, and active audio output device
+   - Loaded built-in SynthDefs
+4. If audio fails to boot or no device is selected, also call \`list_and_set_audio_device\` (with no arguments) to list available output devices and suggest next steps.`
+          }
+        }
+      ]
+    };
+  }
+
+  private getAddSkillPrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
+    const projectDir = args?.[ "projectDir" ];
+    const overwrite = args?.[ "overwrite" ] === "true";
+
+    const targetHint = projectDir
+      ? `Use \`${projectDir}\` as the target project directory.`
+      : "Use the current workspace/project root directory (resolve the user's active project root rather than the MCP server's home directory if they differ).";
+
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Add the SuperCollider Headless MCP \`SKILL.md\` guide to the project:
+
+1. ${targetHint}
+2. Call \`add_skill_file\` with \`targetPath\` set to \`<projectRoot>/SKILL.md\` and \`overwrite: ${overwrite}\`.
+3. If \`SKILL.md\` already exists and \`overwrite\` is \`false\`, let the user know and ask whether they want to overwrite it.
+4. Once written, confirm the exact file path and briefly note that AI assistants in this project will now follow the verified SuperCollider \`.scd\` workflow (\`inspect_sc_class\` -> \`create_scd_file\` -> \`update_scd_file\` -> \`play_scd_file\` -> \`export_scd_to_wav\`).`
           }
         }
       ]
@@ -778,6 +873,13 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
 
   private async handleExportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHEMA>) {
     const result = await exportScdToWav(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private async handleAddSkillFile(args: z.infer<typeof ADD_SKILL_FILE_SCHEMA>) {
+    const result = await addSkillFile(args);
     return {
       content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
     };

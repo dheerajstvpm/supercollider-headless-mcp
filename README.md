@@ -28,7 +28,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes **13 MCP tools + 3 reusable prompts** for audio synthesis, algorithmic composition, and **file-first music workflows**
+5. Exposes **14 MCP tools + 5 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, algorithmic composition, and **file-first music workflows**
 
 ## 📦 Supported MCP Clients
 
@@ -319,6 +319,20 @@ await mcp.callTool("export_scd_to_wav", {
 
 ---
 
+### 14. `add_skill_file` ⭐ NEW
+Copy the bundled `SKILL.md` guide into a project directory so AI assistants automatically follow the verified `.scd` workflow.
+
+```typescript
+await mcp.callTool("add_skill_file", {
+  targetPath: "./SKILL.md", // Directory or file path (defaults to ./SKILL.md)
+  overwrite: false
+});
+```
+
+**Returns:** Destination path and bytes written (or `alreadyExists: true` if present and `overwrite` is `false`).
+
+---
+
 ## 🎵 Built-in SynthDef Library
 
 | SynthDef | Description | Key Parameters |
@@ -334,7 +348,30 @@ await mcp.callTool("export_scd_to_wav", {
 
 ---
 
-## 🧠 Reusable Prompts
+## 🧠 Reusable Prompts (Slash Commands)
+
+In MCP clients that map server prompts to slash commands (e.g., Claude Code, VS Code Copilot, Cursor), these appear directly in your `/` menu:
+
+### `setup_and_status` ⭐ NEW
+Initialize/boot the headless SuperCollider engine (`setup_engine`) and immediately check server status (`get_status`).
+
+```typescript
+await mcp.getPrompt("setup_and_status", {
+  device: "default",          // Optional audio output device
+  sampleRate: "48000",        // Optional sample rate
+  forceReprovision: "false"   // Optional: "true" to re-download runtime
+});
+```
+
+### `add_skill` ⭐ NEW
+Add the bundled `SKILL.md` guide into your current project root (`add_skill_file`).
+
+```typescript
+await mcp.getPrompt("add_skill", {
+  projectDir: ".",            // Optional project directory (defaults to workspace root)
+  overwrite: "false"          // Optional: "true" to replace existing SKILL.md
+});
+```
 
 ### `compose_track`
 Generate complete multi-track compositions.

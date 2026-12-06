@@ -126,6 +126,7 @@ await mcp.callTool("export_scd_to_wav", {
 | `list_and_set_audio_device` | List/switch audio devices |
 | `get_status` | Server status: boot, CPU, synths, SynthDefs |
 | `check_updates` | Check npm for newer package version |
+| `add_skill_file` | Copy bundled `SKILL.md` into a project directory |
 | `export_wav` | Legacy NRT-only render (use `export_scd_to_wav` instead) |
 
 ---
@@ -145,10 +146,12 @@ await mcp.callTool("export_scd_to_wav", {
 
 ---
 
-## Reusable Prompts (Call via `mcp.getPrompt`)
+## Reusable Prompts / Slash Commands (Call via `mcp.getPrompt`)
 
 | Prompt | Description |
 |--------|-------------|
+| `setup_and_status` | Boot SuperCollider engine (`setup_engine`) and verify server status (`get_status`) |
+| `add_skill` | Copy `SKILL.md` into the current project root (`add_skill_file`) |
 | `compose_track` | Generate complete multi-track composition |
 | `design_synth` | Design custom SynthDef with best practices |
 | `create_song_project` | Scaffold 3-file `.scd` project structure |
