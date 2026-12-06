@@ -113,11 +113,12 @@ async function extractArchive(archivePath: string, destDir: string, platform: st
 
 function pruneBloat(scDir: string): void {
   const toRemove = [
-    "scide*", "HelpSource", "translations", "qt-*", "qml*",
-    "designer", "linguist", "assistant", "SuperCollider.app/Contents/Resources/HelpSource",
+    "scide*", "translations", "qt-*", "qml*",
+    "designer", "linguist", "assistant",
     "SuperCollider.app/Contents/Resources/translations",
     "SuperCollider.app/Contents/Resources/sclang.app/Contents/Resources/translations"
   ];
+  // NOTE: HelpSource/ is PRESERVED for SCDoc documentation lookups (.schelp files)
   for (const pattern of toRemove) {
     try {
       const items = readdirSync(scDir);
@@ -297,4 +298,18 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
 
 export function getRuntimeDir(): string {
   return RUNTIME_BASE;
+}
+
+export function getHelpSourceDir(): string {
+  const { platform: plt } = getPlatformInfo();
+  const archName = getArchName();
+  const runtimeDir = join(RUNTIME_BASE, `supercollider-${plt}-${archName}`);
+
+  if (plt === "macos") {
+    return join(runtimeDir, "SuperCollider.app", "Contents", "Resources", "HelpSource");
+  } else if (plt === "windows") {
+    return join(runtimeDir, "HelpSource");
+  } else {
+    return join(runtimeDir, "HelpSource");
+  }
 }

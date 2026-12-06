@@ -26,6 +26,12 @@ import {
   SCD_FILE_TOOLS,
   SCD_FILE_SCHEMAS
 } from "./tools/scdFiles.js";
+import {
+  inspectScClass,
+  lookupScDocs,
+  SC_DOCS_TOOLS,
+  SC_DOCS_SCHEMAS
+} from "./tools/scDocs.js";
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
@@ -58,6 +64,9 @@ const CHECK_UPDATES_SCHEMA = z.object({
   includePrerelease: z.boolean().optional().default(false).describe("Include pre-release versions (alpha, beta, rc)")
 });
 
+const INSPECT_SC_CLASS_SCHEMA = SC_DOCS_SCHEMAS.INSPECT_SC_CLASS_SCHEMA;
+const LOOKUP_SC_DOCS_SCHEMA = SC_DOCS_SCHEMAS.LOOKUP_SC_DOCS_SCHEMA;
+
 const CREATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.CREATE_SCD_FILE_SCHEMA;
 const UPDATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.UPDATE_SCD_FILE_SCHEMA;
 const PLAY_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.PLAY_SCD_FILE_SCHEMA;
@@ -68,6 +77,13 @@ SuperCollider Headless MCP Server — File-First Music Workflow
 
 This server gives you a managed headless SuperCollider engine (sclang + scsynth) with a built-in SynthDef library.
 All tools operate on .scd files in the user's workspace — persistent, Git-trackable compositions.
+
+=== DOCUMENTATION & INTROSPECTION WORKFLOW (use BEFORE writing code) ===
+
+0. VERIFY: Before writing any SuperCollider code, ALWAYS verify UGen/pattern arguments:
+   → Call inspect_sc_class("ClassName") for exact method signatures, arg names, defaults, superclass chain
+   → Call lookup_sc_docs("query") for official .schelp documentation with examples
+   → Eliminates hallucinated UGen arguments without needing a separate LSP
 
 === FILE-FIRST WORKFLOW (follow this for all music tasks) ===
 
@@ -103,7 +119,8 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 - Use Pmono for mono synths (bass, lead)
 - Use Ppar for parallel composition
 - Stop before redefining: Pdef(\\name).stop
-- Master limiter (\\mcpLimiter) always active on bus 0
+- Master limiter (\\mcpLimiter) always active on output bus 0
+- VERIFY ALL UGEN ARGS WITH inspect_sc_class BEFORE WRITING CODE
 `;
 
 class SuperColliderMCPServer {
@@ -210,6 +227,7 @@ class SuperColliderMCPServer {
             required: []
           }
         },
+        ...SC_DOCS_TOOLS,
         ...SCD_FILE_TOOLS
       ]
     }));
@@ -233,6 +251,10 @@ class SuperColliderMCPServer {
             return await this.handleGetStatus(GET_STATUS_SCHEMA.parse(args));
           case "check_updates":
             return await this.handleCheckUpdates(CHECK_UPDATES_SCHEMA.parse(args));
+          case "inspect_sc_class":
+            return await this.handleInspectScClass(INSPECT_SC_CLASS_SCHEMA.parse(args));
+          case "lookup_sc_docs":
+            return await this.handleLookupScDocs(LOOKUP_SC_DOCS_SCHEMA.parse(args));
           case "create_scd_file":
             return await this.handleCreateScdFile(CREATE_SCD_FILE_SCHEMA.parse(args));
           case "update_scd_file":
@@ -701,6 +723,20 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       if (ca !== cb) return ca - cb;
     }
     return 0;
+  }
+
+  private async handleInspectScClass(args: z.infer<typeof INSPECT_SC_CLASS_SCHEMA>) {
+    const result = await inspectScClass(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private async handleLookupScDocs(args: z.infer<typeof LOOKUP_SC_DOCS_SCHEMA>) {
+    const result = await lookupScDocs(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
   }
 
   private async handleCreateScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>) {

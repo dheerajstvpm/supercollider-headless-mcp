@@ -9,6 +9,13 @@
 
 An **Model Context Protocol (MCP) server** that gives any MCP-compatible LLM unrestricted access to **SuperCollider** audio synthesis (`scsynth`) and algorithmic composition (`sclang`) — **zero manual installation required**.
 
+## 🆕 v0.1.9 Highlights
+
+- **`inspect_sc_class`** — Compiler reflection: exact class hierarchy, all class/instance methods with argument names & defaults
+- **`lookup_sc_docs`** — Official `.schelp` documentation parsed to clean Markdown with runnable examples
+- **`HelpSource/` preserved** in headless runtime for offline SCDoc lookups
+- **Portable `SKILL.md`** — drop into any project for structured composition workflows (Claude Code, Copilot, Cursor, Cline)
+
 ## 🚀 One-Command Installation
 
 ```bash
@@ -90,7 +97,37 @@ await mcp.callTool("setup_engine", {
 
 ---
 
-### 2. `play_code`
+### 2. `inspect_sc_class` ⭐ NEW
+**Compiler introspection** — inspect any SuperCollider class via reflection. Returns exact class hierarchy, all class/instance methods with argument names and default values. Eliminates hallucinated UGen arguments.
+
+```typescript
+await mcp.callTool("inspect_sc_class", {
+  className: "SinOsc"  // or "RLPF", "Pbind", "Env", "Scale", "UGen"
+});
+```
+
+**Returns:** Structured JSON with:
+- `className`, `superclass`, `isUGen`
+- `classMethods[]`: `{ name, argNames[], defaults[], numArgs }`
+- `instanceMethods[]`: `{ name, argNames[], defaults[], numArgs, definingClass }`
+- `allUGenSubclasses[]` (when querying "UGen")
+
+---
+
+### 3. `lookup_sc_docs` ⭐ NEW
+**Official documentation lookup** — searches `.schelp` files via `SCDoc`, falls back to HelpSource directory search. Parses and strips `.schelp` tags into clean Markdown with summary, arguments, and runnable examples.
+
+```typescript
+await mcp.callTool("lookup_sc_docs", {
+  query: "SinOsc"  // or "PmonoArtic", "Granular Synthesis", "Ndef"
+});
+```
+
+**Returns:** `{ markdown: "clean documentation...", rawContent: "original .schelp" }`
+
+---
+
+### 4. `play_code`
 Evaluate arbitrary `sclang` code — SynthDefs, Pdefs, Tdefs, Ndefs, patterns, buffers, microtonal scales.
 
 ```typescript
@@ -134,7 +171,7 @@ await mcp.callTool("list_and_set_audio_device", { setDevice: "Headphones" });
 
 ---
 
-### 5. `export_wav`
+### 6. `export_wav`
 Render a self-contained pattern/score to a 24-bit `.wav` file using Non-Real-Time mode (`Score.recordNRT`).
 
 ```typescript
@@ -352,6 +389,27 @@ my-ambient-track/
 
 ### Custom SynthDef Design
 > "Design a FM synthesis bass SynthDef with 2 operators, configurable ratio, index, and ADSR envelope. Include example Pbind usage."
+
+---
+
+## 📚 Documentation & Introspection Workflow (v0.1.9+)
+
+**Before writing any SuperCollider code, ALWAYS verify UGen/pattern arguments:**
+
+### Step 0: VERIFY — Eliminate Hallucinated Arguments
+```
+User: "Create a reverb using FreeVerb"
+LLM: → inspect_sc_class("FreeVerb")     // Exact method signatures, arg names, defaults
+LLM: → lookup_sc_docs("FreeVerb")       // Official docs with examples
+```
+
+### Step 1-4: File-First Workflow (as above)
+
+### Benefits:
+- ✅ **Zero hallucination** — exact signatures from compiler reflection
+- ✅ **Offline docs** — HelpSource/.schelp files preserved in headless runtime
+- ✅ **Runnable examples** — parsed from official .schelp to clean Markdown
+- ✅ **UGen discovery** — `inspect_sc_class("UGen")` lists all UGen subclasses
 
 ---
 

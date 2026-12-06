@@ -1,0 +1,242 @@
+# SuperCollider Headless MCP — Skill Definition
+
+Portable skill file for **Claude Code**, **Copilot**, **Cursor**, **Cline** — drop into any music project to enable structured SuperCollider composition workflows.
+
+---
+
+## Overview
+
+This skill gives LLMs direct, live access to:
+
+1. **Official SuperCollider Documentation** (`.schelp` files via `SCDoc`)
+2. **Compiler Introspection** (exact UGen/method signatures via reflection)
+3. **File-First `.scd` Workflow** (create, edit, play, export to `.wav`)
+4. **Zero-Install SuperCollider** (headless `sclang` + `scsynth` auto-provisioned)
+
+**MCP Server:** `supercollider-headless-mcp` (auto-downloads SuperCollider runtime)
+
+---
+
+## Required MCP Configuration
+
+### VS Code / Copilot (`.vscode/mcp.json`)
+```json
+{
+  "servers": {
+    "supercollider": {
+      "command": "npx",
+      "args": ["-y", "supercollider-headless-mcp"],
+      "env": {}
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "supercollider": {
+      "command": "npx",
+      "args": ["-y", "supercollider-headless-mcp"]
+    }
+  }
+}
+```
+
+### Cline (`.cline/mcp_settings.json`)
+```json
+{
+  "mcpServers": {
+    "supercollider": {
+      "command": "npx",
+      "args": ["-y", "supercollider-headless-mcp"]
+    }
+  }
+}
+```
+
+---
+
+## Mandatory LLM Workflow (Follow This Order)
+
+### Step 0: VERIFY — Before Writing Any Code
+```typescript
+// ALWAYS call these first to eliminate hallucinated UGen arguments
+await mcp.callTool("inspect_sc_class", { className: "SinOsc" });
+await mcp.callTool("lookup_sc_docs", { query: "SinOsc" });
+```
+
+### Step 1: CREATE — Persist Compositions to `.scd` Files
+```typescript
+await mcp.callTool("create_scd_file", {
+  filePath: "my-song/01_synths.scd",
+  code: `s.sync; SynthDef(\\myPad, { ... }).add; s.sync;`,
+  autoPlay: true,
+  overwrite: false
+});
+```
+
+### Step 2: UPDATE — Surgical Hot-Swap Edits
+```typescript
+await mcp.callTool("update_scd_file", {
+  filePath: "my-song/02_patterns.scd",
+  searchBlock: "Pdef(\\bass, ...old...);",
+  replaceBlock: "Pdef(\\bass, ...new...);",
+  autoPlay: true  // Hot-swaps live via Pdef, no audio dropout
+});
+```
+
+### Step 3: PLAY — Layer or Replace Audio
+```typescript
+// Layer multiple files
+await mcp.callTool("play_scd_file", { filePath: "my-song/01_synths.scd", stopPrevious: false });
+await mcp.callTool("play_scd_file", { filePath: "my-song/02_patterns.scd", stopPrevious: false });
+
+// Or replace current sound
+await mcp.callTool("play_scd_file", { filePath: "my-song/full.scd", stopPrevious: true });
+```
+
+### Step 4: EXPORT — Render to Verified `.wav`
+```typescript
+await mcp.callTool("export_scd_to_wav", {
+  filePath: "my-song/03_arrangement.scd",
+  outputWavPath: "my-song/render/final.wav",
+  durationSeconds: 60,
+  sampleRate: 48000,
+  bitDepth: "int24"
+});
+```
+
+---
+
+## Available Tools
+
+| Tool | Purpose |
+|------|---------|
+| `setup_engine` | Provision runtime, boot scsynth, load SynthDef library |
+| `inspect_sc_class` | **Reflection**: exact class hierarchy, method signatures, arg names, defaults |
+| `lookup_sc_docs` | **Documentation**: official `.schelp` → clean Markdown with examples |
+| `create_scd_file` | Create `.scd` file, auto-evaluate (`autoPlay: true`) |
+| `update_scd_file` | Full replace or surgical search/replace, hot-swap live |
+| `play_scd_file` | Play `.scd` from disk, layerable (`stopPrevious: false`) |
+| `export_scd_to_wav` | Dual-mode render: NRT + server recording fallback |
+| `play_code` | Evaluate arbitrary `sclang` code directly |
+| `stop_all` | Silence all sound (`CmdPeriod.run`) |
+| `list_and_set_audio_device` | List/switch audio devices |
+| `get_status` | Server status: boot, CPU, synths, SynthDefs |
+| `check_updates` | Check npm for newer package version |
+| `export_wav` | Legacy NRT-only render (use `export_scd_to_wav` instead) |
+
+---
+
+## Built-In SynthDefs (Always Available)
+
+| SynthDef | Description | Key Parameters |
+|----------|-------------|----------------|
+| `\warmStrings` | Rich analog-style pads | freq, amp, gate, attack, decay, sustain, release, cutoff, res, pan |
+| `\soloFlute` | Expressive flute with vibrato | freq, amp, gate, vibratoRate, vibratoDepth, breathiness, pan |
+| `\subBass` | Deep sub-bass with drive | freq, amp, gate, attack, decay, sustain, release, drive, pan |
+| `\pluckSynth` | Karplus-Strong plucked strings | freq, amp, gate, attack, decay, coef, pan |
+| `\kick` | Punchy kick drum | freq, amp, gate, attack, decay, pitchDecay, drive, pan |
+| `\snare` | Snare with tone/noise mix | freq, amp, gate, attack, decay, tone, noiseMix, pan |
+| `\hihat` | Closed/open hi-hat | freq, amp, gate, attack, decay, open, pan |
+| `\mcpLimiter` | Master safety limiter (always active) | threshold, dur |
+
+---
+
+## Reusable Prompts (Call via `mcp.getPrompt`)
+
+| Prompt | Description |
+|--------|-------------|
+| `compose_track` | Generate complete multi-track composition |
+| `design_synth` | Design custom SynthDef with best practices |
+| `create_song_project` | Scaffold 3-file `.scd` project structure |
+
+---
+
+## Project Structure Template
+
+```
+my-song/
+├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── 02_patterns.scd    # Pdef patterns for each instrument/voice
+├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro
+└── render/            # Exported .wav files
+```
+
+---
+
+## Key Conventions for LLMs
+
+- **Always** `s.sync` before starting patterns
+- Use `Pdef` for persistent patterns (hot-swappable via `update_scd_file`)
+- Use `Pbind` with `\degree`, `\octave`, `\dur`, `\amp` for notes
+- Use `Pmono` for monophonic synths (bass, lead)
+- Use `Ppar` for parallel pattern composition
+- Stop before redefining: `Pdef(\name).stop`
+- Master limiter (`\mcpLimiter`) always active on output bus 0
+- **VERIFY ALL UGEN ARGS WITH `inspect_sc_class` BEFORE WRITING CODE**
+
+---
+
+## Example: Minimal Ambient Track
+
+```typescript
+// 1. Verify SinOsc args
+await mcp.callTool("inspect_sc_class", { className: "SinOsc" });
+
+// 2. Create synths
+await mcp.callTool("create_scd_file", {
+  filePath: "ambient/01_synths.scd",
+  code: `
+    s.sync;
+    SynthDef(\\drone, { |out=0, freq=110, amp=0.2, gate=1, attack=10, release=10, cutoff=500, res=0.3|
+      var sig = SinOsc.ar([freq, freq*1.003, freq*2, freq*3]);
+      sig = RLPF.ar(sig, cutoff, res);
+      sig = LeakDC.ar(sig);
+      Out.ar(out, Pan2.ar(sig, 0, amp * EnvGen.kr(Env.asr(attack, 1, release), gate, doneAction: 2)));
+    }).add;
+    s.sync;
+  `,
+  autoPlay: true
+});
+
+// 3. Create patterns
+await mcp.callTool("create_scd_file", {
+  filePath: "ambient/02_patterns.scd",
+  code: `
+    s.sync;
+    Pdef(\\drone, Pbind(
+      \\instrument, \\drone,
+      \\degree, Pseq([0, 3, 5, 7, 10], inf),
+      \\octave, 3,
+      \\dur, Pseq([8, 8, 8, 8, 16], inf),
+      \\amp, 0.15,
+      \\cutoff, Pseq([400, 600, 500, 800, 300], inf)
+    )).play;
+  `,
+  autoPlay: true
+});
+
+// 4. Export to WAV
+await mcp.callTool("export_scd_to_wav", {
+  filePath: "ambient/02_patterns.scd",
+  durationSeconds: 120
+});
+```
+
+---
+
+## Installation in Your Project
+
+1. Add MCP config to your IDE (see above)
+2. Drop this `SKILL.md` into your project root
+3. Restart your IDE / reload MCP servers
+4. Start composing — the LLM now has live SuperCollider access
+
+---
+
+## Version
+
+This skill targets **supercollider-headless-mcp v0.1.9+**
