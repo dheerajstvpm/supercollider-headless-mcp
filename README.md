@@ -20,7 +20,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes 6 MCP tools + 2 reusable prompts for audio synthesis and algorithmic composition
+5. Exposes **10 MCP tools + 3 reusable prompts** for audio synthesis, algorithmic composition, and **file-first music workflows**
 
 ## 📦 Supported MCP Clients
 
@@ -164,6 +164,114 @@ await mcp.callTool("get_status", {});
 
 ---
 
+### 7. `create_scd_file` ⭐ NEW
+Create a new `.scd` SuperCollider file in the workspace, optionally evaluating it live. Creates parent directories, ensures proper `( ... )` block wrapping.
+
+```typescript
+await mcp.callTool("create_scd_file", {
+  filePath: "my-song/01_synths.scd",    // Relative to workspace or absolute
+  code: `
+    s.sync;
+    SynthDef(\\myPad, { |out=0, freq=440, amp=0.3, gate=1, cutoff=2000, res=0.5|
+      var sig = Saw.ar([freq, freq*1.01]) * 0.5;
+      sig = RLPF.ar(sig, cutoff, res);
+      sig = LeakDC.ar(sig);
+      Out.ar(out, Pan2.ar(sig, 0, amp * EnvGen.kr(Env.asr(0.5, 1, 2), gate, doneAction: 2)));
+    }).add;
+    s.sync;
+  `,
+  autoPlay: true,      // Evaluate immediately in sclang (default: true)
+  overwrite: false     // Overwrite existing file (default: false)
+});
+```
+
+**Returns:** Saved file path, absolute path, and live evaluation output/errors.
+
+---
+
+### 8. `update_scd_file` ⭐ NEW
+Update an existing `.scd` file with full replacement **or** surgical search/replace patch. Re-evaluates in sclang with Pdef hot-swapping for seamless live updates.
+
+**Full replacement:**
+```typescript
+await mcp.callTool("update_scd_file", {
+  filePath: "my-song/01_synths.scd",
+  updatedCode: `
+    s.sync;
+    SynthDef(\\myPad, { |out=0, freq=440, amp=0.4, gate=1, cutoff=3000, res=0.3|
+      var sig = Saw.ar([freq, freq*1.01]) * 0.6;
+      sig = RLPF.ar(sig, cutoff, res);
+      sig = LeakDC.ar(sig);
+      Out.ar(out, Pan2.ar(sig, 0, amp * EnvGen.kr(Env.asr(0.5, 1, 2), gate, doneAction: 2)));
+    }).add;
+    s.sync;
+  `,
+  autoPlay: true
+});
+```
+
+**Surgical patch (change just one Pdef/SynthDef):**
+```typescript
+await mcp.callTool("update_scd_file", {
+  filePath: "my-song/02_patterns.scd",
+  searchBlock: `Pdef(\\bass, Pbind(
+  \\instrument, \\subBass,
+  \\degree, Pseq([0, 3, 5, 7], inf),
+  \\octave, 3,
+  \\dur, 0.5,
+  \\amp, 0.4
+));`,
+  replaceBlock: `Pdef(\\bass, Pbind(
+  \\instrument, \\subBass,
+  \\degree, Pseq([0, 2, 4, 5, 7, 9, 11], inf),
+  \\octave, 3,
+  \\dur, Pseq([0.5, 0.25, 0.25], inf),
+  \\amp, 0.5
+));`,
+  autoPlay: true  // Hot-swaps live via Pdef (no audio dropout)
+});
+```
+
+**Returns:** Updated file path and live evaluation output/errors.
+
+---
+
+### 9. `play_scd_file` ⭐ NEW
+Play a `.scd` file from disk in the live sclang session. Supports **layering multiple files** (e.g., `synths.scd` + `drums.scd` + `melody.scd`) or stopping previous sound first.
+
+```typescript
+// Layer multiple files
+await mcp.callTool("play_scd_file", { filePath: "my-song/01_synths.scd", stopPrevious: false });
+await mcp.callTool("play_scd_file", { filePath: "my-song/02_patterns.scd", stopPrevious: false });
+await mcp.callTool("play_scd_file", { filePath: "my-song/03_arrangement.scd", stopPrevious: false });
+
+// Or replace current sound
+await mcp.callTool("play_scd_file", { filePath: "my-song/full-arrangement.scd", stopPrevious: true });
+```
+
+**Returns:** Execution output, errors, return value.
+
+---
+
+### 10. `export_scd_to_wav` ⭐ NEW
+Render **any** `.scd` file to WAV using robust dual-mode pipeline:
+1. **Fast NRT** (`Score.recordNRT`) for pattern-based code (Pdef, Pbind, Score)
+2. **Auto-fallback** to server disk recording for **arbitrary code** (Tdef, Ndef, Routine, granular, FX chains, live Synths)
+
+```typescript
+await mcp.callTool("export_scd_to_wav", {
+  filePath: "my-song/03_arrangement.scd",
+  outputWavPath: "my-song/render/final-track.wav",  // Optional: defaults to <filename>.wav next to .scd
+  durationSeconds: 60,
+  sampleRate: 48000,
+  bitDepth: "int24"  // "int16" | "int24" | "float" (default: int24)
+});
+```
+
+**Returns:** Verified output file path, file size (bytes), duration, sample rate, bit depth, and sclang output.
+
+---
+
 ## 🎵 Built-in SynthDef Library
 
 | SynthDef | Description | Key Parameters |
@@ -206,6 +314,26 @@ await mcp.getPrompt("design_synth", {
 });
 ```
 
+### `create_song_project` ⭐ NEW
+Scaffold a clean multi-file `.scd` project structure for a new song.
+
+```typescript
+await mcp.getPrompt("create_song_project", {
+  projectName: "my-ambient-track",
+  style: "ambient",
+  bpm: "80",
+  key: "D minor"
+});
+```
+
+**Generates three files via `create_scd_file`:**
+```
+my-ambient-track/
+├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── 02_patterns.scd    # Pdef patterns for each instrument/voice
+├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro, transitions
+```
+
 ---
 
 ## 💡 Example Prompts for LLMs
@@ -224,6 +352,44 @@ await mcp.getPrompt("design_synth", {
 
 ### Custom SynthDef Design
 > "Design a FM synthesis bass SynthDef with 2 operators, configurable ratio, index, and ADSR envelope. Include example Pbind usage."
+
+---
+
+## 🎼 File-First Music Workflow (v0.1.5+)
+
+The server now encourages a **file-first workflow** so users get persistent, Git-trackable compositions:
+
+### When user asks to CREATE music:
+```
+User: "Make an ambient track with pads and bass"
+LLM: → create_scd_file("song/01_synths.scd", synthDefCode, autoPlay: true)
+LLM: → create_scd_file("song/02_patterns.scd", patternCode, autoPlay: true)
+LLM: → create_scd_file("song/03_arrangement.scd", arrangementCode, autoPlay: true)
+```
+
+### When user asks to TWEAK:
+```
+User: "Make the bass darker and slower"
+LLM: → update_scd_file("song/02_patterns.scd", searchBlock: "...old bass Pdef...", replaceBlock: "...new bass Pdef...", autoPlay: true)
+```
+
+### When user wants to HEAR a saved composition:
+```
+User: "Play my song"
+LLM: → play_scd_file("song/03_arrangement.scd", stopPrevious: true)
+```
+
+### When user wants to EXPORT audio:
+```
+User: "Export a 2-minute WAV"
+LLM: → export_scd_to_wav("song/03_arrangement.scd", durationSeconds: 120)
+```
+
+### Benefits:
+- ✅ **Persistent source files** in user's workspace (Git-trackable)
+- ✅ **Live + disk sync** — `update_scd_file` hot-swaps via Pdef (no audio dropouts)
+- ✅ **Layerable** — `play_scd_file` with `stopPrevious: false` lets you stack `synths.scd` + `drums.scd` + `melody.scd`
+- ✅ **Universal export** — `export_scd_to_wav` works on ANY `.scd` (NRT + server recording fallback)
 
 ---
 
@@ -262,8 +428,9 @@ npx -y supercollider-headless-mcp --force-reprovision
 │  │ Provisioner │  │ SC Session   │  │ MCP Tools/Prompts  │  │
 │  │ (download,  │──│ (sclang +    │──│ (setup, play,      │  │
 │  │  extract,   │  │  scsynth,    │  │  stop, device,     │  │
-│  │  prune)     │  │  SynthDefs)  │  │  export, status)   │  │
-│  └─────────────┘  └──────────────┘  └────────────────────┘  │
+│  │  prune)     │  │  SynthDefs)  │  │  export, status,   │  │
+│  └─────────────┘  └──────────────┘  │  scd file tools)   │  │
+│                                     └────────────────────┘  │
 └─────────────────────────┬───────────────────────────────────┘
                           │ spawn
                           ▼

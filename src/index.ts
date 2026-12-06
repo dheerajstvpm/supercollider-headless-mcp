@@ -18,6 +18,14 @@ import {
   ServerStatus,
   EvaluationResult
 } from "./engine/scSession.js";
+import {
+  createScdFile,
+  updateScdFile,
+  playScdFile,
+  exportScdToWav,
+  SCD_FILE_TOOLS,
+  SCD_FILE_SCHEMAS
+} from "./tools/scdFiles.js";
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
@@ -46,6 +54,54 @@ const EXPORT_WAV_SCHEMA = z.object({
 
 const GET_STATUS_SCHEMA = z.object({});
 
+const CREATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.CREATE_SCD_FILE_SCHEMA;
+const UPDATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.UPDATE_SCD_FILE_SCHEMA;
+const PLAY_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.PLAY_SCD_FILE_SCHEMA;
+const EXPORT_SCD_TO_WAV_SCHEMA = SCD_FILE_SCHEMAS.EXPORT_SCD_TO_WAV_SCHEMA;
+
+const SERVER_INSTRUCTIONS = `
+SuperCollider Headless MCP Server — File-First Music Workflow
+
+This server gives you a managed headless SuperCollider engine (sclang + scsynth) with a built-in SynthDef library.
+All tools operate on .scd files in the user's workspace — persistent, Git-trackable compositions.
+
+=== FILE-FIRST WORKFLOW (follow this for all music tasks) ===
+
+1. CREATE: When user asks to compose, make a beat, design a sound, or start a song:
+   → Call create_scd_file to save code to a .scd file in their project (e.g., "song/01_synths.scd")
+   → Set autoPlay: true to hear it immediately
+   → This gives them a permanent source file they can version-control
+
+2. UPDATE: When user asks to tweak, adjust, modify, or iterate:
+   → Call update_scd_file with searchBlock + replaceBlock for surgical edits
+   → Or updatedCode for full rewrites
+   → Set autoPlay: true — changes hot-swap live via Pdef (no audio dropouts)
+   → Disk and live state stay synchronized
+
+3. PLAY: When user wants to hear a saved composition:
+   → Call play_scd_file — loads from disk, evaluates in live session
+   → Use stopPrevious: false to layer files (synths.scd + drums.scd + melody.scd)
+   → Use stopPrevious: true to replace current sound
+
+4. EXPORT: When user asks to bounce, render, download, or save audio:
+   → Call export_scd_to_wav — robust dual-mode pipeline:
+      - Fast NRT (Score.recordNRT) for pattern-based code
+      - Auto-fallback to server disk recording for ANY code (Tdef, Ndef, Routine, granular, FX)
+   → Returns verified .wav path, size, duration
+
+=== BUILT-IN SYNTHDEFS (always available) ===
+\\warmStrings | \\soloFlute | \\subBass | \\pluckSynth | \\kick | \\snare | \\hihat | \\mcpLimiter
+
+=== BEST PRACTICES FOR LLMs ===
+- Always s.sync before starting patterns
+- Use Pdef for persistent patterns (hot-swappable via update_scd_file)
+- Use Pbind with \\degree, \\octave, \\dur, \\amp for notes
+- Use Pmono for mono synths (bass, lead)
+- Use Ppar for parallel composition
+- Stop before redefining: Pdef(\\name).stop
+- Master limiter (\\mcpLimiter) always active on bus 0
+`;
+
 class SuperColliderMCPServer {
   private server: Server;
   private runtime: RuntimeInfo | null = null;
@@ -61,7 +117,8 @@ class SuperColliderMCPServer {
         capabilities: {
           tools: {},
           prompts: {}
-        }
+        },
+        instructions: SERVER_INSTRUCTIONS
       }
     );
 
@@ -137,7 +194,8 @@ class SuperColliderMCPServer {
             type: "object",
             properties: {}
           }
-        }
+        },
+        ...SCD_FILE_TOOLS
       ]
     }));
 
@@ -158,6 +216,14 @@ class SuperColliderMCPServer {
             return await this.handleExportWav(EXPORT_WAV_SCHEMA.parse(args));
           case "get_status":
             return await this.handleGetStatus(GET_STATUS_SCHEMA.parse(args));
+          case "create_scd_file":
+            return await this.handleCreateScdFile(CREATE_SCD_FILE_SCHEMA.parse(args));
+          case "update_scd_file":
+            return await this.handleUpdateScdFile(UPDATE_SCD_FILE_SCHEMA.parse(args));
+          case "play_scd_file":
+            return await this.handlePlayScdFile(PLAY_SCD_FILE_SCHEMA.parse(args));
+          case "export_scd_to_wav":
+            return await this.handleExportScdToWav(EXPORT_SCD_TO_WAV_SCHEMA.parse(args));
           default:
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
@@ -191,6 +257,16 @@ class SuperColliderMCPServer {
             { name: "controls", description: "List of control parameters needed", required: false },
             { name: "polyphony", description: "Number of voices", required: false }
           ]
+        },
+        {
+          name: "create_song_project",
+          description: "Scaffold a clean multi-file .scd project structure (01_synths.scd, 02_patterns.scd, 03_arrangement.scd) for a new song",
+          arguments: [
+            { name: "projectName", description: "Project folder name (e.g., 'my-song')", required: true },
+            { name: "style", description: "Musical style (ambient, techno, experimental, etc.)", required: false },
+            { name: "bpm", description: "Tempo in BPM", required: false },
+            { name: "key", description: "Musical key (e.g., C major, D minor)", required: false }
+          ]
         }
       ]
     }));
@@ -203,6 +279,8 @@ class SuperColliderMCPServer {
           return this.getComposeTrackPrompt(args);
         case "design_synth":
           return this.getDesignSynthPrompt(args);
+        case "create_song_project":
+          return this.getCreateSongProjectPrompt(args);
         default:
           throw new McpError(ErrorCode.MethodNotFound, `Unknown prompt: ${name}`);
       }
@@ -232,15 +310,15 @@ class SuperColliderMCPServer {
 - Instruments available: ${instruments}
 
 **Best Practices to Follow:**
-1. Use \\\`s.sync\\\` before starting patterns to ensure SynthDefs are compiled
-2. Use \\\`Pdef\\\` for persistent patterns that can be modified live
-3. Use \\\`Pbrown\\\`, \\\`Prand\\\`, \\\`Pseq\\\`, \\\`Pseries\\\` for generative sequences
-4. Use \\\`Pbind\\\` with \\\`\\\\degree\\\`, \\\`\\\\octave\\\`, \\\`\\\\dur\\\`, \\\`\\\\amp\\\` for note patterns
-5. Use \\\`Pmono\\\` for monophonic synths (bass, lead)
-6. Use \\\`Ppar\\\` for parallel pattern composition
-7. Always clean up with \\\`Pdef(\\\\name).stop\\\` before redefining
-8. Use the built-in SynthDefs: \\\\warmStrings, \\\\soloFlute, \\\\subBass, \\\\pluckSynth, \\\\kick, \\\\snare, \\\\hihat
-9. Master limiter (\\\\mcpLimiter) is always active on output bus 0
+1. Use \`s.sync\` before starting patterns to ensure SynthDefs are compiled
+2. Use \`Pdef\` for persistent patterns that can be modified live
+3. Use \`Pbrown\`, \`Prand\`, \`Pseq\`, \`Pseries\` for generative sequences
+4. Use \`Pbind\` with \`\\degree\`, \`\\octave\`, \`\\dur\`, \`\\amp\` for note patterns
+5. Use \`Pmono\` for monophonic synths (bass, lead)
+6. Use \`Ppar\` for parallel pattern composition
+7. Always clean up with \`Pdef(\\name).stop\` before redefining
+8. Use the built-in SynthDefs: \\warmStrings, \\soloFlute, \\subBass, \\pluckSynth, \\kick, \\snare, \\hihat
+9. Master limiter (\\mcpLimiter) is always active on output bus 0
 
 **Example Structure:**
 \`\`\`supercollider
@@ -298,16 +376,16 @@ Generate complete, working SuperCollider code for this composition.`,
 - Polyphony: ${polyphony} voices
 
 **SynthDef Best Practices:**
-1. Always use \\\`doneAction: 2\\\` in EnvGen for automatic synth cleanup
-2. Use \\\`LeakDC.ar\\\` on audio outputs to prevent DC offset
-3. Use \\\`Pan2.ar\\\` for stereo positioning with \\\`pan\\\` control
-4. Scale amplitudes with \\\`amp\\\` control and envelope
-5. Use \\\`gate\\\` for sustain/release control (1 = on, 0 = release)
+1. Always use \`doneAction: 2\` in EnvGen for automatic synth cleanup
+2. Use \`LeakDC.ar\` on audio outputs to prevent DC offset
+3. Use \`Pan2.ar\` for stereo positioning with \`pan\` control
+4. Scale amplitudes with \`amp\` control and envelope
+5. Use \`gate\` for sustain/release control (1 = on, 0 = release)
 6. Keep frequency modulation musical (use ratios, not absolute Hz offsets)
-7. For filters: use \\\`RLPF\\\`, \\\`RHPF\\\`, \\\`BPF\\\` with \\\`cutoff\\\` and \\\`res\\\` controls
-8. Add \\\`Limiter\\\` or \\\`tanh\\\` soft clipping for safety
-9. Use \\\`Out.ar(out, sig)\\\` with \\\`out\\\` bus argument (default 0)
-10. Register with \\\`.add\\\` to add to SynthDescLib
+7. For filters: use \`RLPF\`, \`RHPF\`, \`BPF\` with \`cutoff\` and \`res\` controls
+8. Add \`Limiter\` or \`tanh\` soft clipping for safety
+9. Use \`Out.ar(out, sig)\` with \`out\` bus argument (default 0)
+10. Register with \`.add\` to add to SynthDescLib
 
 **Template:**
 \`\`\`supercollider
@@ -336,6 +414,62 @@ SynthDef(\\mySynth, { |out=0, freq=440, amp=0.5, gate=1,
 \`\`\`
 
 Generate a complete, well-commented SynthDef for the specified type with the requested features. Include example usage with Pbind.`,
+          }
+        }
+      ]
+    };
+  }
+
+  private getCreateSongProjectPrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
+    const projectName = args?.[ "projectName" ] || "my-song";
+    const style = args?.[ "style" ] || "ambient";
+    const bpm = args?.[ "bpm" ] || "90";
+    const key = args?.[ "key" ] || "C major";
+
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Scaffold a new SuperCollider song project in folder "${projectName}/" with three .scd files:
+
+**Project Structure:**
+\`\`\`
+${projectName}/
+├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── 02_patterns.scd    # Pdef patterns for each instrument/voice
+├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro, transitions
+\`\`\`
+
+**Requirements:**
+- Style: ${style}
+- Tempo: ${bpm} BPM
+- Key: ${key}
+- Use built-in SynthDefs where possible: \\warmStrings, \\soloFlute, \\subBass, \\pluckSynth, \\kick, \\snare, \\hihat
+- Define custom SynthDefs in 01_synths.scd if needed
+- 02_patterns.scd: Define Pdefs for each voice (bass, lead, pads, drums, etc.)
+- 03_arrangement.scd: Use Pdef(\\arrangement, Ppar([...])).play with Pseq/Ppar for song sections
+- All files should be playable independently AND together (layerable via play_scd_file)
+
+**File 1: 01_synths.scd**
+- s.sync; SynthDef definitions; .add; s.sync
+
+**File 2: 02_patterns.scd**
+- s.sync; Pdef(\\bass, ...); Pdef(\\lead, ...); Pdef(\\drums, ...); etc.
+- Each Pdef uses instruments from 01_synths.scd or built-ins
+
+**File 3: 03_arrangement.scd**
+- s.sync;
+- Pdef(\\arrangement, Ppar([
+    Pdef(\\bass),
+    Pdef(\\lead),
+    Pdef(\\drums),
+    // ...
+  ])).play;
+- Or use Pseq for section-based arrangement
+
+Generate all three files as separate create_scd_file calls. Start with 01_synths.scd.`,
           }
         }
       ]
@@ -465,6 +599,34 @@ Generate a complete, well-commented SynthDef for the specified type with the req
         type: "text",
         text: JSON.stringify({ success: true, status }, null, 2)
       }]
+    };
+  }
+
+  private async handleCreateScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>) {
+    const result = await createScdFile(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private async handleUpdateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>) {
+    const result = await updateScdFile(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private async handlePlayScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
+    const result = await playScdFile(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private async handleExportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHEMA>) {
+    const result = await exportScdToWav(args);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
     };
   }
 
