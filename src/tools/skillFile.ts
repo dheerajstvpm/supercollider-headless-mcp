@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 
 const ADD_SKILL_FILE_SCHEMA = z.object({
   targetPath: z
@@ -44,25 +45,23 @@ export const SKILL_FILE_TOOLS = [
 
 function resolveSkillDestination(targetPath?: string): string {
   if (!targetPath || !targetPath.trim()) {
-    return resolve(process.cwd(), "SKILL.md");
+    return resolveSafeWorkspacePath("SKILL.md").fullPath;
   }
 
   const trimmed = targetPath.trim();
-  const resolved =
-    isAbsolute(trimmed) || /^[A-Za-z]:/.test(trimmed)
-      ? resolve(trimmed)
-      : resolve(process.cwd(), trimmed);
+  const { fullPath: resolved } = resolveSafeWorkspacePath(trimmed, { allowRoot: true });
 
-  if (trimmed.endsWith("/") || trimmed.endsWith("\\")) {
-    return join(resolved, "SKILL.md");
+  if (
+    trimmed.endsWith("/") ||
+    trimmed.endsWith("\\") ||
+    (existsSync(resolved) && statSync(resolved).isDirectory()) ||
+    !basename(resolved).toLowerCase().endsWith(".md")
+  ) {
+    return resolveSafeWorkspacePath(join(resolved, "SKILL.md")).fullPath;
   }
 
-  if (existsSync(resolved) && statSync(resolved).isDirectory()) {
-    return join(resolved, "SKILL.md");
-  }
-
-  if (!basename(resolved).toLowerCase().endsWith(".md")) {
-    return join(resolved, "SKILL.md");
+  if (basename(resolved).toLowerCase() !== "skill.md") {
+    throw new Error("Access denied: add_skill_file can only write files named SKILL.md.");
   }
 
   return resolved;

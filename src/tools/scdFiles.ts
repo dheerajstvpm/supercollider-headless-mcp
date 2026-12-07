@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { join, resolve, dirname, basename, relative, isAbsolute } from "node:path";
+import { join, dirname, basename, relative } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { SCSession, getGlobalSession, escapeSclangString, toSclangPath } from "../engine/scSession.js";
+import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 
 const CREATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Relative to workspace or absolute .scd path"),
@@ -31,28 +32,10 @@ const PLAY_SCD_FILE_SCHEMA = z.object({
 const EXPORT_SCD_TO_WAV_SCHEMA = z.object({
   filePath: z.string().describe("Input .scd file path"),
   outputWavPath: z.string().optional().describe("Output WAV path (defaults to <filename>.wav next to .scd)"),
-  durationSeconds: z.number().positive().describe("Render duration in seconds"),
-  sampleRate: z.number().optional().default(48000).describe("Sample rate for rendering"),
+  durationSeconds: z.number().finite().positive().max(3600).describe("Render duration in seconds"),
+  sampleRate: z.number().int().min(8000).max(384000).optional().default(48000).describe("Sample rate for rendering"),
   bitDepth: z.enum(["int16", "int24", "float"]).optional().default("int24").describe("Sample format for WAV")
 });
-
-function getWorkspaceRoot(): string {
-  return process.cwd();
-}
-
-function resolveFilePath(filePath: string): string {
-  if (isAbsolute(filePath) || /^[A-Za-z]:/.test(filePath)) {
-    return resolve(filePath);
-  }
-  return resolve(getWorkspaceRoot(), filePath);
-}
-
-function ensureScdExtension(filePath: string): string {
-  if (!filePath.endsWith(".scd")) {
-    return filePath + ".scd";
-  }
-  return filePath;
-}
 
 function formatScdCode(code: string): string {
   const trimmed = code.trim();
@@ -115,9 +98,9 @@ evalRes;
 }
 
 export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>) {
-  const filePath = ensureScdExtension(resolveFilePath(args.filePath));
-  const workspaceRoot = getWorkspaceRoot();
-  const relPath = relative(workspaceRoot, filePath);
+  const { fullPath: filePath, relativePath: relPath } = resolveSafeWorkspacePath(args.filePath, {
+    ensureExtension: ".scd"
+  });
 
   if (existsSync(filePath) && !args.overwrite) {
     throw new Error(`File already exists: ${relPath}. Use overwrite: true to replace.`);
@@ -152,9 +135,9 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
 }
 
 export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>) {
-  const filePath = ensureScdExtension(resolveFilePath(args.filePath));
-  const workspaceRoot = getWorkspaceRoot();
-  const relPath = relative(workspaceRoot, filePath);
+  const { fullPath: filePath, relativePath: relPath } = resolveSafeWorkspacePath(args.filePath, {
+    ensureExtension: ".scd"
+  });
 
   if (!existsSync(filePath)) {
     throw new Error(`File not found: ${relPath}`);
@@ -194,15 +177,15 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
 }
 
 export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
-  const session = await ensureSession();
-  const filePath = ensureScdExtension(resolveFilePath(args.filePath));
-  const workspaceRoot = getWorkspaceRoot();
-  const relPath = relative(workspaceRoot, filePath);
+  const { fullPath: filePath, relativePath: relPath } = resolveSafeWorkspacePath(args.filePath, {
+    ensureExtension: ".scd"
+  });
 
   if (!existsSync(filePath)) {
     throw new Error(`File not found: ${relPath}`);
   }
 
+  const session = await ensureSession();
   const code = readFileSync(filePath, "utf-8");
 
   if (args.stopPrevious) {
@@ -230,18 +213,12 @@ function sampleFormatToSc(bitDepth: string): string {
 }
 
 export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHEMA>) {
-  const session = await ensureSession();
-  const filePath = ensureScdExtension(resolveFilePath(args.filePath));
-  const workspaceRoot = getWorkspaceRoot();
-  const relPath = relative(workspaceRoot, filePath);
+  const { workspaceRoot, fullPath: filePath, relativePath: relPath } = resolveSafeWorkspacePath(args.filePath, {
+    ensureExtension: ".scd"
+  });
 
   if (!existsSync(filePath)) {
     throw new Error(`Input .scd file not found: ${relPath}`);
-  }
-
-  let scdCode = readFileSync(filePath, "utf-8");
-  if (/SynthDef\s*\(/.test(scdCode) && !/s\.sync/.test(scdCode)) {
-    scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
 
   let outputWavPath = args.outputWavPath;
@@ -250,7 +227,14 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     const dir = dirname(filePath);
     outputWavPath = join(dir, `${baseName}.wav`);
   } else {
-    outputWavPath = resolveFilePath(outputWavPath);
+    outputWavPath = resolveSafeWorkspacePath(outputWavPath, { ensureExtension: ".wav" }).fullPath;
+  }
+
+  const session = await ensureSession();
+
+  let scdCode = readFileSync(filePath, "utf-8");
+  if (/SynthDef\s*\(/.test(scdCode) && !/s\.sync/.test(scdCode)) {
+    scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
 
   const outputDir = dirname(outputWavPath);
@@ -356,7 +340,7 @@ if (exportError.notNil) { Error(exportError).throw; };
 filePath;
 `;
 
-  const timeoutMs = Math.max(60000, (duration + 30) * 1000);
+  const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
   const result = await session.evaluate(exportScript, timeoutMs);
 
   // Brief pause to ensure OS file handle flush is visible to statSync

@@ -41,27 +41,27 @@ import {
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
-  sampleRate: z.number().optional().default(48000),
-  blockSize: z.number().optional().default(64),
-  device: z.string().optional()
+  sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
+  blockSize: z.number().int().min(1).max(8192).optional().default(64),
+  device: z.string().max(256).optional()
 });
 
 const PLAY_CODE_SCHEMA = z.object({
   code: z.string(),
-  timeout: z.number().optional().default(60000)
+  timeout: z.number().int().min(1000).max(600000).optional().default(60000)
 });
 
 const STOP_ALL_SCHEMA = z.object({});
 
 const LIST_AND_SET_AUDIO_DEVICE_SCHEMA = z.object({
-  setDevice: z.string().optional()
+  setDevice: z.string().max(256).optional()
 });
 
 const EXPORT_WAV_SCHEMA = z.object({
   code: z.string(),
   outputPath: z.string(),
-  duration: z.number().optional().default(30),
-  sampleRate: z.number().optional().default(48000)
+  duration: z.number().finite().positive().max(3600).optional().default(30),
+  sampleRate: z.number().int().min(8000).max(384000).optional().default(48000)
 });
 
 const GET_STATUS_SCHEMA = z.object({});
@@ -760,7 +760,8 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       const url = `https://registry.npmjs.org/${packageName}/latest`;
       const response = await fetch(url, {
         headers: { "Accept": "application/json" },
-        redirect: "follow"
+        redirect: "follow",
+        signal: AbortSignal.timeout(10_000)
       });
 
       if (!response.ok) {
@@ -774,7 +775,10 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       let latestPrerelease = null;
       if (args.includePrerelease) {
         const allUrl = `https://registry.npmjs.org/${packageName}`;
-        const allResponse = await fetch(allUrl, { headers: { "Accept": "application/json" } });
+        const allResponse = await fetch(allUrl, {
+          headers: { "Accept": "application/json" },
+          signal: AbortSignal.timeout(10_000)
+        });
         if (allResponse.ok) {
           const allData = await allResponse.json() as { versions: Record<string, any>; "dist-tags": Record<string, string> };
           const versions = Object.keys(allData.versions).sort((a, b) => {

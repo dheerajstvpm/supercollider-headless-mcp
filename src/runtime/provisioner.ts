@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
-import { join, resolve, basename, dirname } from "node:path";
-import { existsSync, mkdirSync, rmSync, cpSync, readdirSync, statSync } from "node:fs";
-import { execSync, execFileSync } from "node:child_process";
+import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
+import { existsSync, mkdirSync, rmSync, cpSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
 
 function getPlatform(): string {
@@ -43,10 +44,61 @@ function getArchName(): string {
   return a === "x64" ? "x86_64" : a === "arm64" ? "aarch64" : a;
 }
 
+function validateGitHubAssetUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS release asset URL: ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isAllowed =
+    host === "github.com" ||
+    host.endsWith(".github.com") ||
+    host.endsWith(".githubusercontent.com");
+  if (!isAllowed) {
+    throw new Error(`Refusing release asset URL from unexpected host: ${host}`);
+  }
+  return parsed;
+}
+
+function extractSafeArchiveName(assetUrl: string, plt: string): string {
+  const parsed = validateGitHubAssetUrl(assetUrl);
+  const name = posix.basename(parsed.pathname);
+  if (!name || name === "." || name === ".." || !/^[A-Za-z0-9._-]+$/.test(name)) {
+    throw new Error(`Unsafe archive filename in release URL: ${name}`);
+  }
+  const validExt =
+    (plt === "windows" && /\.zip$/i.test(name)) ||
+    (plt === "macos" && /\.dmg$/i.test(name)) ||
+    (plt === "linux" && /\.tar\.(xz|gz)$/i.test(name));
+  if (!validExt) {
+    throw new Error(`Unexpected archive extension for ${plt}: ${name}`);
+  }
+  return name;
+}
+
+function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir): void {
+  const resolvedRoot = resolve(rootDir);
+  const entries = readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(currentDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      const target = readlinkSync(fullPath);
+      const resolvedTarget = resolve(dirname(fullPath), target);
+      const rel = relative(resolvedRoot, resolvedTarget);
+      if (rel === ".." || rel.startsWith("..") && rel.split(/[\\/]/)[0] === ".." || isAbsolute(rel)) {
+        throw new Error(`Refusing symlink escaping runtime directory: ${fullPath} -> ${target}`);
+      }
+    } else if (entry.isDirectory()) {
+      assertNoEscapingSymlinks(resolvedRoot, fullPath);
+    }
+  }
+}
+
 async function fetchLatestRelease(): Promise<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }> {
   const response = await fetch(GITHUB_API, {
     headers: { "User-Agent": "supercollider-headless-mcp", "Accept": "application/vnd.github.v3+json" },
-    redirect: "follow"
+    redirect: "follow",
+    signal: AbortSignal.timeout(30_000)
   });
   if (!response.ok) throw new Error(`GitHub API error: ${response.status}`);
   const data = await response.json() as { tag_name: string; assets: Array<{ name: string; browser_download_url: string }> };
@@ -62,15 +114,68 @@ function findAssetUrl(assets: Array<{ name: string; browser_download_url: string
   const pattern = patterns[plt];
   if (!pattern) return null;
   const asset = assets.find(a => pattern.test(a.name));
-  return asset?.browser_download_url ?? null;
+  if (!asset?.browser_download_url) return null;
+  validateGitHubAssetUrl(asset.browser_download_url);
+  return asset.browser_download_url;
 }
 
-async function downloadFile(url: string, dest: string): Promise<void> {
-  const response = await fetch(url, { redirect: "follow" });
+async function downloadFile(url: string, dest: string): Promise<Buffer> {
+  validateGitHubAssetUrl(url);
+  const response = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(300_000)
+  });
   if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-  const arrayBuffer = await response.arrayBuffer();
+  if (response.url) {
+    validateGitHubAssetUrl(response.url);
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
   const fs = await import("node:fs/promises");
-  await fs.writeFile(dest, Buffer.from(arrayBuffer));
+  await fs.writeFile(dest, buffer);
+  return buffer;
+}
+
+async function verifyOptionalSha256(
+  assets: Array<{ name: string; browser_download_url: string }>,
+  archiveName: string,
+  archiveBuffer: Buffer
+): Promise<void> {
+  const lowerArchive = archiveName.toLowerCase();
+  const checksumAsset = assets.find(a => {
+    const lower = a.name.toLowerCase();
+    return lower === `${lowerArchive}.sha256` || /^sha256sums(\.txt)?$/.test(lower);
+  });
+  if (!checksumAsset?.browser_download_url) return;
+
+  validateGitHubAssetUrl(checksumAsset.browser_download_url);
+  const res = await fetch(checksumAsset.browser_download_url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(15_000)
+  });
+  if (!res.ok) return;
+  if (res.url) {
+    validateGitHubAssetUrl(res.url);
+  }
+
+  const text = await res.text();
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  let expectedHex: string | null = null;
+  for (const line of lines) {
+    const match = line.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$/);
+    if (!match) continue;
+    const hex = match[1]!.toLowerCase();
+    const fileRef = match[2]?.trim();
+    if (!fileRef || posix.basename(fileRef).toLowerCase() === lowerArchive) {
+      expectedHex = hex;
+      break;
+    }
+  }
+  if (!expectedHex) return;
+
+  const actualHex = createHash("sha256").update(archiveBuffer).digest("hex").toLowerCase();
+  if (actualHex !== expectedHex) {
+    throw new Error(`SHA-256 checksum mismatch for ${archiveName}: expected ${expectedHex}, got ${actualHex}`);
+  }
 }
 
 async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
@@ -92,24 +197,24 @@ async function extractArchive(archivePath: string, destDir: string, plt: string)
     }
     case "macos": {
       const mountPoint = "/Volumes/SuperCollider";
-      execSync(`hdiutil attach "${archivePath}" -mountpoint "${mountPoint}" -nobrowse -quiet`, { stdio: "ignore" });
+      execFileSync("hdiutil", ["attach", archivePath, "-mountpoint", mountPoint, "-nobrowse", "-quiet"], { stdio: "ignore" });
       try {
         const appPath = join(mountPoint, "SuperCollider.app");
         if (existsSync(appPath)) {
-          cpSync(appPath, join(destDir, "SuperCollider.app"), { recursive: true });
+          cpSync(appPath, join(destDir, "SuperCollider.app"), { recursive: true, verbatimSymlinks: true });
         } else {
           const items = readdirSync(mountPoint);
           for (const item of items) {
-            cpSync(join(mountPoint, item), join(destDir, item), { recursive: true });
+            cpSync(join(mountPoint, item), join(destDir, item), { recursive: true, verbatimSymlinks: true });
           }
         }
       } finally {
-        execSync(`hdiutil detach "${mountPoint}" -quiet`, { stdio: "ignore" });
+        execFileSync("hdiutil", ["detach", mountPoint, "-quiet"], { stdio: "ignore" });
       }
       break;
     }
     case "linux": {
-      execSync(`tar -xf "${archivePath}" -C "${destDir}"`, { stdio: "ignore" });
+      execFileSync("tar", ["-xf", archivePath, "-C", destDir], { stdio: "ignore" });
       break;
     }
   }
@@ -200,7 +305,11 @@ function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string;
 
 function getVersion(sclangPath: string): string {
   try {
-    const output = execSync(`"${sclangPath}" -v`, { encoding: "utf-8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+    const output = execFileSync(sclangPath, ["-v"], {
+      encoding: "utf-8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
     return output.trim();
   } catch {
     return "unknown";
@@ -319,12 +428,14 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
   const assetUrl = findAssetUrl(release.assets, plt, archName);
   if (!assetUrl) throw new Error(`No suitable release asset found for ${plt}/${archName}`);
 
-  const archiveName = basename(assetUrl);
+  const archiveName = extractSafeArchiveName(assetUrl, plt);
   const archivePath = join(runtimeDir, archiveName);
 
-  await downloadFile(assetUrl, archivePath);
+  const archiveBuffer = await downloadFile(assetUrl, archivePath);
+  await verifyOptionalSha256(release.assets, archiveName, archiveBuffer);
   await extractArchive(archivePath, runtimeDir, plt);
   rmSync(archivePath, { force: true });
+  assertNoEscapingSymlinks(runtimeDir);
 
   const found = findSCLangAndSCSynth(runtimeDir);
   if (!found) throw new Error("Failed to locate sclang/scsynth after extraction");

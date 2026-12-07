@@ -2,9 +2,10 @@ import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo } from "../runtime/provisioner.js";
+import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 
 export interface SessionOptions {
   sclangPath: string;
@@ -42,14 +43,17 @@ export interface EvaluationResult {
   marker: string;
 }
 
-/** Escape a string for safe interpolation inside sclang double quotes. */
+/** Escape a string for safe interpolation inside sclang double quotes and strip IPC control bytes. */
 export function escapeSclangString(value: string): string {
   return value
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\r/g, "\\r")
     .replace(/\n/g, "\\n")
-    .replace(/\t/g, "\\t");
+    .replace(/\t/g, "\\t")
+    .replace(/\v/g, "\\v")
+    .replace(/\f/g, "\\f")
+    .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, "");
 }
 
 /** Normalize a filesystem path to forward slashes and escape for sclang strings. */
@@ -58,8 +62,14 @@ export function toSclangPath(filePath: string): string {
 }
 
 function buildStartupCode(options: SessionOptions): string {
-  const sampleRateLine = options.sampleRate ? `s.options.sampleRate = ${options.sampleRate};` : "";
-  const blockSizeLine = options.blockSize ? `s.options.blockSize = ${options.blockSize};` : "";
+  const sampleRateLine =
+    options.sampleRate !== undefined && Number.isFinite(options.sampleRate) && options.sampleRate > 0
+      ? `s.options.sampleRate = ${Math.trunc(options.sampleRate)};`
+      : "";
+  const blockSizeLine =
+    options.blockSize !== undefined && Number.isFinite(options.blockSize) && options.blockSize > 0
+      ? `s.options.blockSize = ${Math.trunc(options.blockSize)};`
+      : "";
   const deviceLine = options.device ? `s.options.device = "${escapeSclangString(options.device)}";` : "";
 
   return `
@@ -493,7 +503,10 @@ export class SCSession extends EventEmitter {
       return Promise.reject(new Error("Session not booted"));
     }
 
-    const marker = `eval_${Date.now()}_${++this.evalCount}`;
+    const safeTimeoutMs = Number.isFinite(timeoutMs)
+      ? Math.min(Math.max(Math.trunc(timeoutMs), 1000), 2_147_483_647)
+      : 60000;
+    const marker = `eval_${++this.evalCount}_${randomUUID().replace(/-/g, "_")}`;
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -502,9 +515,16 @@ export class SCSession extends EventEmitter {
           if (this.activeMarker === marker) {
             this.activeMarker = null;
           }
+          try {
+            if (this.sclang?.stdin?.writable) {
+              this.sclang.stdin.write("CmdPeriod.run;\n\x0c");
+            }
+          } catch {
+            // ignore interrupt failure
+          }
           reject(new Error("Evaluation timeout"));
         }
-      }, timeoutMs);
+      }, safeTimeoutMs);
 
       this.pendingEvaluations.set(marker, {
         marker,
@@ -571,7 +591,20 @@ export class SCSession extends EventEmitter {
   }
 
   async exportWav(code: string, outputPath: string, duration: number = 30, sampleRate: number = 48000): Promise<string> {
-    const sclangPath = toSclangPath(outputPath);
+    if (!Number.isFinite(duration) || duration <= 0 || duration > 3600) {
+      throw new Error("Invalid export duration: must be a finite number between 0 and 3600 seconds.");
+    }
+    if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 384000) {
+      throw new Error("Invalid sampleRate: must be between 8000 and 384000 Hz.");
+    }
+
+    const { fullPath: safeOutputPath } = resolveSafeWorkspacePath(outputPath, { ensureExtension: ".wav" });
+    const outDir = dirname(safeOutputPath);
+    if (!existsSync(outDir)) {
+      mkdirSync(outDir, { recursive: true });
+    }
+
+    const sclangPath = toSclangPath(safeOutputPath);
     const escapedCode = escapeSclangString(code);
     const renderCode = `
       var filePath = "${sclangPath}";
@@ -595,10 +628,10 @@ export class SCSession extends EventEmitter {
       filePath;
     `;
 
-    const timeoutMs = Math.max(60000, (duration + 30) * 1000);
+    const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
     const result = await this.evaluate(renderCode, timeoutMs);
     if (result.error) throw new Error(result.error);
-    return outputPath;
+    return safeOutputPath;
   }
 
   isRunning(): boolean {

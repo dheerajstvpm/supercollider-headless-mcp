@@ -92,9 +92,16 @@ export function stripSchelpTags(text: string): string {
   return out;
 }
 
+const SC_CLASS_NAME_REGEX = /^[A-Z][A-Za-z0-9_]*$/;
+
 export async function inspectScClass(args: z.infer<typeof INSPECT_SC_CLASS_SCHEMA>) {
-  const session = await ensureSession();
   const className = args.className.trim();
+  if (!SC_CLASS_NAME_REGEX.test(className)) {
+    throw new Error(
+      `Invalid SuperCollider class name '${className}'. Expected an identifier starting with an uppercase letter (A-Z, a-z, 0-9, _).`
+    );
+  }
+  const session = await ensureSession();
   const escapedClassName = escapeSclangString(className);
 
   const code = `
@@ -279,6 +286,9 @@ function findBestSchelpMatch(helpSourceDir: string, query: string): { filePath: 
 }
 
 export async function lookupScDocs(args: z.infer<typeof LOOKUP_SC_DOCS_SCHEMA>) {
+  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(args.query)) {
+    throw new Error("Documentation query contains invalid control characters.");
+  }
   const query = args.query.trim();
   if (!query) {
     throw new Error("Documentation query cannot be empty.");
