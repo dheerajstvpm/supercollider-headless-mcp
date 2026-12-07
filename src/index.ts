@@ -287,7 +287,7 @@ class SuperColliderMCPServer {
         }
       } catch (error) {
         if (error instanceof z.ZodError) {
-          throw new McpError(ErrorCode.InvalidParams, `Invalid parameters: ${error.errors.map(e => e.message).join(", ")}`);
+          throw new McpError(ErrorCode.InvalidParams, `Invalid parameters: ${error.issues.map(e => e.message).join(", ")}`);
         }
         if (error instanceof McpError) {
           throw error;
