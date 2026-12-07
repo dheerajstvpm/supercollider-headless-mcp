@@ -1,3 +1,8 @@
+---
+name: supercollider-headless-mcp
+description: Compose, live-code, hot-swap, and render SuperCollider (.scd) audio tracks using the supercollider-headless-mcp server. Use when the user asks to create music, design SynthDefs, write sclang patterns, or export WAV audio.
+---
+
 # SuperCollider Headless MCP — Skill Definition
 
 Portable skill file for **Claude Code**, **Copilot**, **Cursor**, **Cline** — drop into any music project to enable structured SuperCollider composition workflows.
@@ -18,6 +23,11 @@ This skill gives LLMs direct, live access to:
 ---
 
 ## Required MCP Configuration
+
+### Claude Code (CLI)
+```bash
+claude mcp add supercollider -- npx -y supercollider-headless-mcp
+```
 
 ### VS Code / Copilot (`.vscode/mcp.json`)
 ```json
