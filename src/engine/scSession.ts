@@ -1,23 +1,36 @@
 import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
+import { assertSafeSclangCode, SecurityCapabilityFlags } from "../utils/sclangSecurity.js";
 
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
+const MAX_LOG_ENTRIES = 500;
 
 export interface SessionOptions {
   sclangPath: string;
   scsynthPath: string;
+  supernovaPath?: string;
   scDir: string;
   sampleRate?: number;
   blockSize?: number;
   device?: string;
+  outDevice?: string;
+  inDevice?: string;
+  numOutputBusChannels?: number;
+  numInputBusChannels?: number;
+  memSize?: number;
+  numWireBufs?: number;
+  numBuffers?: number;
+  maxNodes?: number;
+  useSupernova?: boolean;
+  enableLimiter?: boolean;
+  limiterThreshold?: number;
   headless?: boolean;
   startupTimeoutMs?: number;
 }
@@ -30,6 +43,7 @@ export interface SynthInfo {
 
 export interface ServerStatus {
   booted: boolean;
+  engine: string;
   sampleRate: number;
   blockSize: number;
   numSynths: number;
@@ -38,7 +52,30 @@ export interface ServerStatus {
   avgCpuPercent: number;
   loadedSynthDefs: string[];
   audioDevice: string;
+  outDevice: string;
+  inDevice: string;
   outputBusChannels: number;
+  inputBusChannels: number;
+  memSize: number;
+  numWireBufs: number;
+  numBuffers: number;
+  limiterEnabled: boolean;
+  limiterThreshold: number;
+}
+
+export interface AudioDeviceInventory {
+  outDevices: string[];
+  inDevices: string[];
+  currentDevice: string;
+  currentOutDevice: string;
+  currentInDevice: string;
+}
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  source: "stdout" | "stderr" | "internal";
+  message: string;
 }
 
 export interface EvaluationResult {
@@ -46,6 +83,36 @@ export interface EvaluationResult {
   error: string | null;
   returnValue: unknown;
   marker: string;
+}
+
+export type AudioHeaderFormat = "wav" | "aiff" | "caf" | "flac";
+export type AudioSampleFormat = "int16" | "int24" | "float";
+export type RenderMode = "auto" | "nrt" | "realtime";
+
+export interface RenderAudioOptions {
+  code: string;
+  outputPath: string;
+  duration?: number;
+  sampleRate?: number;
+  headerFormat?: AudioHeaderFormat;
+  sampleFormat?: AudioSampleFormat;
+  channels?: number;
+  renderMode?: RenderMode;
+  securityContext?: string;
+  securityOverrides?: SecurityCapabilityFlags;
+}
+
+export interface RenderAudioResult {
+  outputPath: string;
+  fileSizeBytes: number;
+  duration: number;
+  sampleRate: number;
+  headerFormat: AudioHeaderFormat;
+  sampleFormat: AudioSampleFormat;
+  channels: number;
+  usedMode: "nrt" | "realtime";
+  sclangOutput: string;
+  sclangError: string | null;
 }
 
 /** Escape a string for safe interpolation inside sclang double quotes and strip IPC control bytes. */
@@ -66,7 +133,24 @@ export function toSclangPath(filePath: string): string {
   return escapeSclangString(filePath.replace(/\\/g, "/"));
 }
 
+function clampInt(val: number | undefined, fallback: number, min: number, max: number): number {
+  if (val === undefined || !Number.isFinite(val)) return fallback;
+  return Math.min(Math.max(Math.trunc(val), min), max);
+}
+
 function buildStartupCode(options: SessionOptions): string {
+  const numOutCh = clampInt(options.numOutputBusChannels, 2, 1, 128);
+  const numInCh = clampInt(options.numInputBusChannels, 2, 0, 128);
+  const memSize = clampInt(options.memSize, 65536, 8192, 2097152);
+  const numWireBufs = clampInt(options.numWireBufs, 512, 64, 4096);
+  const numBuffers = clampInt(options.numBuffers, 2048, 1024, 65536);
+  const maxNodes = clampInt(options.maxNodes, 2048, 1024, 65536);
+  const enableLimiter = options.enableLimiter !== false;
+  const limiterThreshold =
+    options.limiterThreshold !== undefined && Number.isFinite(options.limiterThreshold) && options.limiterThreshold > 0 && options.limiterThreshold <= 1
+      ? options.limiterThreshold
+      : 0.95;
+
   const sampleRateLine =
     options.sampleRate !== undefined && Number.isFinite(options.sampleRate) && options.sampleRate > 0
       ? `s.options.sampleRate = ${Math.trunc(options.sampleRate)};`
@@ -76,25 +160,40 @@ function buildStartupCode(options: SessionOptions): string {
       ? `s.options.blockSize = ${Math.trunc(options.blockSize)};`
       : "";
   const deviceLine = options.device ? `s.options.device = "${escapeSclangString(options.device)}";` : "";
+  const outDeviceLine = options.outDevice ? `s.options.outDevice = "${escapeSclangString(options.outDevice)}";` : "";
+  const inDeviceLine = options.inDevice ? `s.options.inDevice = "${escapeSclangString(options.inDevice)}";` : "";
+  const engineLine = options.useSupernova
+    ? `Server.supernova;\n${options.supernovaPath ? `Server.program = "${toSclangPath(options.supernovaPath)}";` : ""}`
+    : `Server.scsynth;`;
 
   return `
 // MCP SuperCollider Session - Headless Mode
+${engineLine}
 s = Server.default;
-s.options.numOutputBusChannels = 2;
-s.options.numInputBusChannels = 2;
+s.options.numOutputBusChannels = ${numOutCh};
+s.options.numInputBusChannels = ${numInCh};
 s.options.numControlBusChannels = 4096;
 s.options.numAudioBusChannels = 1024;
-s.options.memSize = 8192;
-s.options.maxNodes = 1024;
+s.options.memSize = ${memSize};
+s.options.numWireBufs = ${numWireBufs};
+s.options.numBuffers = ${numBuffers};
+s.options.maxNodes = ${maxNodes};
 s.options.maxSynthDefs = 1024;
 s.options.verbosity = 0;
 ${sampleRateLine}
 ${blockSizeLine}
 ${deviceLine}
+${outDeviceLine}
+${inDeviceLine}
 
 ~mcpSessionId = "${randomUUID()}";
 ~mcpBootTime = Main.elapsedTime;
 ~mcpEvalCount = 0;
+~mcpEngineName = ${options.useSupernova ? '"supernova"' : '"scsynth"'};
+~mcpLimiterEnabled = ${enableLimiter ? "true" : "false"};
+~mcpLimiterThreshold = ${limiterThreshold};
+~mcpBuffers = IdentityDictionary.new;
+~mcpMidiOut = IdentityDictionary.new;
 
 ~mcpToJson = { |val|
   var esc = { |str|
@@ -157,7 +256,7 @@ ${deviceLine}
       ("MCP_ERROR_" ++ marker ++ ":" ++ error.asString.replace("\\n", " ")).postln;
     };
     ("MCP_END_" ++ marker).postln;
-  }, AppClock);
+  }, TempoClock.default);
 };
 
 s.waitForBoot({
@@ -165,12 +264,10 @@ s.waitForBoot({
   "Audio device: ".post; s.options.device.postln;
   "Block size: ".post; s.options.blockSize.postln;
 
-  // Master limiter for safety
+  // Multichannel lookahead safety limiter
   SynthDef(\\mcpLimiter, { |out=0, inBus=0, threshold=0.95, dur=0.01|
-    var sig = In.ar(inBus, 2);
-    var env = Amplitude.ar(sig, dur, dur);
-    var gain = (threshold / (env + 0.001)).min(1);
-    var limited = sig * gain;
+    var sig = In.ar(inBus, ${numOutCh});
+    var limited = Limiter.ar(sig, threshold, dur);
     ReplaceOut.ar(out, limited);
   }).add;
 
@@ -258,7 +355,21 @@ s.waitForBoot({
   s.sync;
 
   ~mcpStartLimiter = {
-    ~mcpLimiter = Synth(\\mcpLimiter, [\\out, 0, \\inBus, 0], s, \\addToTail);
+    if (~mcpLimiterEnabled == true) {
+      ~mcpLimiter = Synth(\\mcpLimiter, [\\out, 0, \\inBus, 0, \\threshold, ~mcpLimiterThreshold], s, \\addToTail);
+    };
+  };
+  ~mcpSetLimiter = { |enabled = true, threshold = 0.95|
+    ~mcpLimiterEnabled = enabled;
+    ~mcpLimiterThreshold = threshold;
+    if (~mcpLimiter.notNil) {
+      try { ~mcpLimiter.free; } {};
+      ~mcpLimiter = nil;
+    };
+    if (enabled == true) {
+      ~mcpLimiter = Synth(\\mcpLimiter, [\\out, 0, \\inBus, 0, \\threshold, threshold], s, \\addToTail);
+    };
+    (limiterEnabled: ~mcpLimiterEnabled, limiterThreshold: ~mcpLimiterThreshold);
   };
   ServerTree.add(~mcpStartLimiter, s);
   ~mcpStartLimiter.value;
@@ -293,6 +404,8 @@ export class SCSession extends EventEmitter {
   private booted = false;
   private synthDefsLoaded = false;
   private evalCount = 0;
+  private logBuffer: LogEntry[] = [];
+  private nextLogId = 1;
 
   constructor(runtime: RuntimeInfo, options: Partial<SessionOptions> = {}) {
     super();
@@ -300,13 +413,59 @@ export class SCSession extends EventEmitter {
     this.options = {
       sclangPath: runtime.sclangPath,
       scsynthPath: runtime.scsynthPath,
+      supernovaPath: runtime.supernovaPath,
       scDir: runtime.scDir,
       sampleRate: options.sampleRate ?? 48000,
       blockSize: options.blockSize ?? 64,
       device: options.device,
+      outDevice: options.outDevice,
+      inDevice: options.inDevice,
+      numOutputBusChannels: options.numOutputBusChannels ?? 2,
+      numInputBusChannels: options.numInputBusChannels ?? 2,
+      memSize: options.memSize ?? 65536,
+      numWireBufs: options.numWireBufs ?? 512,
+      numBuffers: options.numBuffers ?? 2048,
+      maxNodes: options.maxNodes ?? 2048,
+      useSupernova: options.useSupernova ?? false,
+      enableLimiter: options.enableLimiter ?? true,
+      limiterThreshold: options.limiterThreshold ?? 0.95,
       headless: options.headless ?? true,
       startupTimeoutMs: options.startupTimeoutMs ?? 30000
     };
+  }
+
+  getOptions(): SessionOptions {
+    return { ...this.options };
+  }
+
+  private pushLog(source: "stdout" | "stderr" | "internal", message: string): void {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    this.logBuffer.push({
+      id: this.nextLogId++,
+      timestamp: new Date().toISOString(),
+      source,
+      message: trimmed
+    });
+    if (this.logBuffer.length > MAX_LOG_ENTRIES) {
+      this.logBuffer.splice(0, this.logBuffer.length - MAX_LOG_ENTRIES);
+    }
+    this.emit("log", trimmed);
+  }
+
+  getLogs(options: { limit?: number; sinceId?: number; clear?: boolean } = {}): {
+    entries: LogEntry[];
+    latestId: number;
+  } {
+    const sinceId = options.sinceId ?? 0;
+    const limit = Math.min(Math.max(options.limit ?? 100, 1), MAX_LOG_ENTRIES);
+    const filtered = this.logBuffer.filter(e => e.id > sinceId);
+    const entries = filtered.slice(-limit);
+    const latestId = this.nextLogId - 1;
+    if (options.clear) {
+      this.logBuffer = [];
+    }
+    return { entries, latestId };
   }
 
   getRuntime(): RuntimeInfo {
@@ -315,6 +474,11 @@ export class SCSession extends EventEmitter {
 
   async start(): Promise<void> {
     if (this.sclang) return;
+    if (this.options.useSupernova && !this.runtime.supernovaPath) {
+      throw new Error(
+        "Supernova requested (useSupernova: true), but no supernova binary was found in the SuperCollider runtime."
+      );
+    }
 
     const synthDefDir = join(homedir(), ".supercollider-mcp", "synthdefs");
     if (!existsSync(synthDefDir)) {
@@ -483,25 +647,23 @@ export class SCSession extends EventEmitter {
       }
 
       if (trimmed && !trimmed.startsWith("MCP_")) {
-        this.emit("log", trimmed);
+        this.pushLog("stdout", trimmed);
       }
     }
   }
 
   private handleStderr(data: Buffer): void {
     const text = data.toString("utf-8");
+    this.pushLog("stderr", text);
     if (this.listenerCount("error") > 0) {
       this.emit("error", text);
-    } else {
-      this.emit("log", `[stderr] ${text.trimEnd()}`);
     }
   }
 
   private handleError(err: Error): void {
+    this.pushLog("internal", `[error] ${err.message}`);
     if (this.listenerCount("error") > 0) {
       this.emit("error", err.message);
-    } else {
-      this.emit("log", `[error] ${err.message}`);
     }
   }
 
@@ -570,13 +732,28 @@ export class SCSession extends EventEmitter {
   }
 
   async stopAll(): Promise<void> {
-    await this.evaluate("CmdPeriod.run; Pdef.all.do(_.stop);");
+    await this.evaluate(`
+      CmdPeriod.run;
+      Pdef.all.do(_.stop);
+      Tdef.all.do(_.stop);
+      if (\\Ndef.asClass.notNil) { Ndef.all.do(_.clear); };
+    `);
+  }
+
+  async setLimiter(enabled: boolean, threshold: number = 0.95): Promise<{ limiterEnabled: boolean; limiterThreshold: number }> {
+    const clampedThreshold = Math.min(Math.max(threshold, 0.01), 1.0);
+    const result = await this.evaluate(
+      `~mcpSetLimiter.value(${enabled ? "true" : "false"}, ${clampedThreshold});`
+    );
+    if (result.error) throw new Error(result.error);
+    return result.returnValue as { limiterEnabled: boolean; limiterThreshold: number };
   }
 
   async getStatus(): Promise<ServerStatus> {
     const result = await this.evaluate(`
       (
         booted: s.serverRunning,
+        engine: ~mcpEngineName,
         sampleRate: s.sampleRate,
         blockSize: s.options.blockSize,
         numSynths: s.numSynths,
@@ -585,7 +762,15 @@ export class SCSession extends EventEmitter {
         avgCpuPercent: s.avgCPU,
         loadedSynthDefs: SynthDescLib.global.synthDescs.keys.asArray.collect(_.asString).sort,
         audioDevice: (s.options.device ? "default").asString,
-        outputBusChannels: s.options.numOutputBusChannels
+        outDevice: (s.options.outDevice ? s.options.device ? "default").asString,
+        inDevice: (s.options.inDevice ? s.options.device ? "default").asString,
+        outputBusChannels: s.options.numOutputBusChannels,
+        inputBusChannels: s.options.numInputBusChannels,
+        memSize: s.options.memSize,
+        numWireBufs: s.options.numWireBufs,
+        numBuffers: s.options.numBuffers,
+        limiterEnabled: ~mcpLimiterEnabled,
+        limiterThreshold: ~mcpLimiterThreshold
       )
     `);
 
@@ -593,31 +778,56 @@ export class SCSession extends EventEmitter {
     return result.returnValue as ServerStatus;
   }
 
-  async listAudioDevices(): Promise<string[]> {
+  async listAudioDevices(): Promise<AudioDeviceInventory> {
     const result = await this.evaluate(`
-      ServerOptions.outDevices.collect(_.asString)
+      (
+        outDevices: ServerOptions.outDevices.collect(_.asString),
+        inDevices: ServerOptions.inDevices.collect(_.asString),
+        currentDevice: (s.options.device ? "default").asString,
+        currentOutDevice: (s.options.outDevice ? s.options.device ? "default").asString,
+        currentInDevice: (s.options.inDevice ? s.options.device ? "default").asString
+      )
     `);
 
     if (result.error) throw new Error(result.error);
-    return result.returnValue as string[];
+    return result.returnValue as AudioDeviceInventory;
   }
 
-  async setAudioDevice(deviceName: string): Promise<void> {
-    const escaped = escapeSclangString(deviceName);
-    const result = await this.evaluate(`
-      var cond = Condition.new;
-      s.options.device = "${escaped}";
+  async setAudioDevices(opts: { device?: string; outDevice?: string; inDevice?: string }): Promise<void> {
+    const lines: string[] = ["var cond = Condition.new;"];
+    if (opts.device !== undefined) {
+      lines.push(`s.options.device = "${escapeSclangString(opts.device)}";`);
+    }
+    if (opts.outDevice !== undefined) {
+      lines.push(`s.options.outDevice = "${escapeSclangString(opts.outDevice)}";`);
+    }
+    if (opts.inDevice !== undefined) {
+      lines.push(`s.options.inDevice = "${escapeSclangString(opts.inDevice)}";`);
+    }
+    lines.push(`
       s.reboot({
         s.sync;
         cond.unhang;
       });
       cond.hang;
     `);
+    const result = await this.evaluate(lines.join("\n"));
     if (result.error) throw new Error(result.error);
   }
 
-  async exportWav(code: string, outputPath: string, duration: number = 30, sampleRate: number = 48000): Promise<string> {
-    assertSafeSclangCode(code, "export_wav");
+  async setAudioDevice(deviceName: string): Promise<void> {
+    await this.setAudioDevices({ device: deviceName });
+  }
+
+  async renderAudioFile(opts: RenderAudioOptions): Promise<RenderAudioResult> {
+    const duration = opts.duration ?? 30;
+    const sampleRate = opts.sampleRate ?? 48000;
+    const headerFormat: AudioHeaderFormat = opts.headerFormat ?? "wav";
+    const sampleFormat: AudioSampleFormat = opts.sampleFormat ?? "int24";
+    const renderMode: RenderMode = opts.renderMode ?? "auto";
+    const channels = clampInt(opts.channels ?? this.options.numOutputBusChannels, 2, 1, 128);
+
+    assertSafeSclangCode(opts.code, opts.securityContext ?? "render_audio", opts.securityOverrides);
     if (!Number.isFinite(duration) || duration <= 0 || duration > 3600) {
       throw new Error("Invalid export duration: must be a finite number between 0 and 3600 seconds.");
     }
@@ -625,41 +835,258 @@ export class SCSession extends EventEmitter {
       throw new Error("Invalid sampleRate: must be between 8000 and 384000 Hz.");
     }
 
-    const { fullPath: safeOutputPath } = resolveSafeWorkspacePath(outputPath, { ensureExtension: ".wav" });
+    const allowedExts = [".wav", ".aiff", ".aif", ".caf", ".flac"];
+    const defaultExt = headerFormat === "aiff" ? ".aiff" : headerFormat === "caf" ? ".caf" : headerFormat === "flac" ? ".flac" : ".wav";
+    const { fullPath: safeOutputPath } = resolveSafeWorkspacePath(opts.outputPath, {
+      ensureExtension: defaultExt,
+      allowedExtensions: allowedExts
+    });
     assertNotSymlink(safeOutputPath);
     const outDir = dirname(safeOutputPath);
     if (!existsSync(outDir)) {
       mkdirSync(outDir, { recursive: true });
     }
 
-    const sclangPath = toSclangPath(safeOutputPath);
-    const escapedCode = escapeSclangString(code);
-    const renderCode = `
-      var filePath = "${sclangPath}";
-      var userFn;
-      s.recHeaderFormat = "wav";
-      s.recSampleFormat = "int24";
-      s.prepareForRecord(filePath);
-      s.sync;
-      s.record;
-      s.sync;
-      userFn = "${escapedCode}".compile;
-      if (userFn.isNil) { Error("Syntax error in export code").throw; };
-      userFn.value;
-      s.sync;
-      ${duration}.wait;
-      s.stopRecording;
-      Pdef.all.do(_.stop);
-      s.defaultGroup.freeAll;
-      0.5.wait;
-      s.sync;
-      filePath;
-    `;
+    const sclangOutPath = toSclangPath(safeOutputPath);
+    const sclangOscPath = toSclangPath(join(outDir, `${basename(safeOutputPath).replace(/\.[^.]+$/, "")}_nrt.osc`));
+    const escapedCode = escapeSclangString(opts.code);
+    const memSize = clampInt(this.options.memSize, 65536, 8192, 2097152);
+    const numWireBufs = clampInt(this.options.numWireBufs, 512, 64, 4096);
+
+    const renderScript = `
+var filePath = "${sclangOutPath}";
+var oscPath = "${sclangOscPath}";
+var sampleRate = ${sampleRate};
+var headerFormat = "${headerFormat}";
+var sampleFormat = "${sampleFormat}";
+var channels = ${channels};
+var dur = ${duration};
+var renderMode = "${renderMode}";
+var cond = Condition.new;
+var nrtDone = false;
+var usedMode = "realtime";
+var userFn, userResult = nil;
+var exportError = nil;
+
+s.waitForBoot({
+  s.sync;
+  userFn = "${escapedCode}".compile;
+  if (userFn.isNil) {
+    exportError = "Syntax error in export code";
+    cond.unhang;
+  } {
+    if (renderMode != "realtime") {
+      try {
+        var peekCode = "${escapedCode}";
+        var hasDynamicRt = peekCode.contains("Tdef(")
+          or: { peekCode.contains("Ndef(") }
+          or: { peekCode.contains("Routine(") }
+          or: { peekCode.contains("Task(") }
+          or: { peekCode.contains("SoundIn.") }
+          or: { peekCode.contains(".play(") }
+          or: { peekCode.contains("Synth(") };
+
+        if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
+          userResult = userFn.value;
+          if (userResult.isKindOf(Score)) {
+            var nrtCond = Condition.new;
+            var nrtOpts = ServerOptions.new
+              .numOutputBusChannels_(channels)
+              .sampleRate_(sampleRate)
+              .memSize_(${memSize})
+              .numWireBufs_(${numWireBufs});
+            Score.recordNRT(
+              userResult.score,
+              oscPath,
+              filePath,
+              sampleRate: sampleRate,
+              headerFormat: headerFormat,
+              sampleFormat: sampleFormat,
+              options: nrtOpts,
+              duration: dur,
+              action: { nrtCond.unhang; }
+            );
+            nrtCond.hang;
+            if (File.exists(oscPath)) { File.delete(oscPath); };
+            if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
+              nrtDone = true;
+              usedMode = "nrt";
+              "NRT_RENDER_SUCCESS".postln;
+            };
+          };
+        } {
+          if ((renderMode == "nrt") or: { hasDynamicRt.not }) {
+            var newPlaying, targetPat = nil;
+            Pdef.all.do(_.stop);
+            s.sync;
+            userResult = userFn.value;
+            s.sync;
+            newPlaying = Pdef.all.select(_.isPlaying);
+            if (newPlaying.notEmpty) {
+              var pats = newPlaying.values.asArray;
+              newPlaying.do(_.stop);
+              targetPat = if (pats.size == 1) { pats[0] } { Ppar(pats) };
+            } {
+              if (userResult.isKindOf(Pattern)) {
+                targetPat = userResult;
+              };
+            };
+
+            if (targetPat.notNil) {
+              var nrtCond = Condition.new;
+              var proto = Event.default.copy.put(\\tempo, TempoClock.default.tempo);
+              var patScore = targetPat.asScore(dur, 0.02, proto);
+              var msgs = Array.new;
+              var nrtOpts = ServerOptions.new
+                .numOutputBusChannels_(channels)
+                .sampleRate_(sampleRate)
+                .memSize_(${memSize})
+                .numWireBufs_(${numWireBufs});
+
+              msgs = msgs.add([0.0, [\\g_new, 1, 0, 0]]);
+              SynthDescLib.global.synthDescs.do { |desc|
+                if (desc.def.notNil) {
+                  msgs = msgs.add([0.0, [\\d_recv, desc.def.asBytes]]);
+                };
+              };
+              s.cachedBuffersDo { |buf|
+                if (buf.path.notNil) {
+                  msgs = msgs.add([0.0, [\\b_allocRead, buf.bufnum, buf.path]]);
+                };
+              };
+              if (~mcpLimiterEnabled == true) {
+                msgs = msgs.add([0.01, [\\s_new, \\mcpLimiter, 1000, 1, 0, \\out, 0, \\inBus, 0, \\threshold, ~mcpLimiterThreshold ? 0.95]]);
+              };
+              patScore.score.do { |ev|
+                if (ev[1] != [\\c_set, 0, 0]) {
+                  msgs = msgs.add(ev);
+                };
+              };
+              msgs = msgs.sort({ |a, b| a[0] <= b[0] });
+              msgs = msgs.add([dur + 0.02, [\\c_set, 0, 0]]);
+
+              Score.recordNRT(
+                msgs,
+                oscPath,
+                filePath,
+                sampleRate: sampleRate,
+                headerFormat: headerFormat,
+                sampleFormat: sampleFormat,
+                options: nrtOpts,
+                duration: dur,
+                action: { nrtCond.unhang; }
+              );
+              nrtCond.hang;
+              if (File.exists(oscPath)) { File.delete(oscPath); };
+              if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
+                nrtDone = true;
+                usedMode = "nrt";
+                "NRT_PATTERN_RENDER_SUCCESS".postln;
+              };
+            };
+          };
+        };
+      } { |e|
+        ("NRT_FAILED: " ++ e.errorString).postln;
+        if (renderMode == "nrt") {
+          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+        };
+      };
+    };
+
+    if (nrtDone.not and: { exportError.isNil }) {
+      if (renderMode == "nrt") {
+        exportError = "NRT mode requested, but code did not produce a Score or Pattern/Pdef.";
+      } {
+        "FALLBACK_TO_SERVER_RECORDING".postln;
+        Pdef.all.do(_.stop);
+        Tdef.all.do(_.stop);
+        s.defaultGroup.freeAll;
+        s.sync;
+
+        s.recHeaderFormat = headerFormat;
+        s.recSampleFormat = sampleFormat;
+        s.prepareForRecord(filePath, channels);
+        s.sync;
+        s.record(numChannels: channels);
+        s.sync;
+
+        try {
+          userFn.value;
+          s.sync;
+        } { |e|
+          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+        };
+
+        dur.wait;
+        s.stopRecording;
+        Pdef.all.do(_.stop);
+        Tdef.all.do(_.stop);
+        s.defaultGroup.freeAll;
+        0.5.wait;
+        s.sync;
+        usedMode = "realtime";
+        "SERVER_RECORDING_COMPLETE".postln;
+      };
+    };
+
+    if (File.exists(filePath)) {
+      ("EXPORT_VERIFIED: " ++ filePath ++ " (" ++ File.fileSize(filePath) ++ " bytes)").postln;
+    } {
+      "EXPORT_FAILED: file not created".postln;
+    };
+    cond.unhang;
+  };
+});
+cond.hang;
+if (exportError.notNil) { Error(exportError).throw; };
+usedMode;
+`;
 
     const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
-    const result = await this.evaluate(renderCode, timeoutMs);
+    const result = await this.evaluate(renderScript, timeoutMs);
     if (result.error) throw new Error(result.error);
-    return safeOutputPath;
+
+    await new Promise(resolve => setTimeout(resolve, 300));
+
+    let fileSizeBytes = 0;
+    let verified = false;
+    if (existsSync(safeOutputPath)) {
+      const stats = statSync(safeOutputPath);
+      fileSizeBytes = stats.size;
+      verified = fileSizeBytes > 44;
+    }
+
+    if (!verified) {
+      throw new Error(
+        `Export failed: output file not created or empty at ${safeOutputPath}` +
+        (result.error ? ` (${result.error})` : "")
+      );
+    }
+
+    return {
+      outputPath: safeOutputPath,
+      fileSizeBytes,
+      duration,
+      sampleRate,
+      headerFormat,
+      sampleFormat,
+      channels,
+      usedMode: result.returnValue === "nrt" ? "nrt" : "realtime",
+      sclangOutput: result.output,
+      sclangError: result.error
+    };
+  }
+
+  async exportWav(code: string, outputPath: string, duration: number = 30, sampleRate: number = 48000): Promise<string> {
+    const res = await this.renderAudioFile({
+      code,
+      outputPath,
+      duration,
+      sampleRate,
+      securityContext: "export_wav"
+    });
+    return res.outputPath;
   }
 
   isRunning(): boolean {
@@ -700,8 +1127,33 @@ export class SCSession extends EventEmitter {
 
 let globalSession: SCSession | null = null;
 
-export async function getOrCreateSession(runtime: RuntimeInfo, options?: Partial<SessionOptions>): Promise<SCSession> {
-  if (globalSession && globalSession.isRunning()) {
+function sessionOptionsDiffer(current: SessionOptions, next?: Partial<SessionOptions>): boolean {
+  if (!next) return false;
+  const keys: Array<keyof SessionOptions> = [
+    "sampleRate",
+    "blockSize",
+    "device",
+    "outDevice",
+    "inDevice",
+    "numOutputBusChannels",
+    "numInputBusChannels",
+    "memSize",
+    "numWireBufs",
+    "numBuffers",
+    "maxNodes",
+    "useSupernova",
+    "enableLimiter",
+    "limiterThreshold"
+  ];
+  return keys.some(k => next[k] !== undefined && next[k] !== current[k]);
+}
+
+export async function getOrCreateSession(
+  runtime: RuntimeInfo,
+  options?: Partial<SessionOptions>,
+  forceRestart: boolean = false
+): Promise<SCSession> {
+  if (globalSession && globalSession.isRunning() && !forceRestart && !sessionOptionsDiffer(globalSession.getOptions(), options)) {
     return globalSession;
   }
 

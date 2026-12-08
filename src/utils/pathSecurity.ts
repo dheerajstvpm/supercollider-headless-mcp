@@ -1,5 +1,5 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 const MAX_SYMLINK_DEPTH = 32;
 
@@ -133,6 +133,8 @@ function hasBlockedSegmentOrTarget(candidate: string, relativePath: string): boo
 export interface ResolveSafePathOptions {
   /** Required file extension (e.g. ".scd" or ".wav"), appended if missing. */
   ensureExtension?: string;
+  /** Allowed file extensions (e.g. [".wav", ".aiff", ".flac"]); appends ensureExtension if missing or rejects mismatched extension. */
+  allowedExtensions?: string[];
   /** Allow resolving to the workspace root directory itself (e.g. for directory arguments). */
   allowRoot?: boolean;
 }
@@ -157,7 +159,15 @@ export function resolveSafeWorkspacePath(
   const workspaceRoot = getWorkspaceRoot();
 
   let target = trimmed;
-  if (options.ensureExtension && !target.toLowerCase().endsWith(options.ensureExtension.toLowerCase())) {
+  if (options.allowedExtensions && options.allowedExtensions.length > 0) {
+    const ext = extname(target).toLowerCase();
+    const allowed = options.allowedExtensions.map(e => e.toLowerCase());
+    if (!ext) {
+      target += options.ensureExtension ?? allowed[0]!;
+    } else if (!allowed.includes(ext)) {
+      throw new Error(`Invalid file extension '${ext}'. Allowed extensions: ${allowed.join(", ")}.`);
+    }
+  } else if (options.ensureExtension && !target.toLowerCase().endsWith(options.ensureExtension.toLowerCase())) {
     target += options.ensureExtension;
   }
 
@@ -189,4 +199,69 @@ export function resolveSafeWorkspacePath(
     fullPath: canonical,
     relativePath: relPath
   };
+}
+
+export interface WorkspaceFileEntry {
+  relativePath: string;
+  absolutePath: string;
+  sizeBytes: number;
+  extension: string;
+}
+
+const DEFAULT_AUDIO_EXTENSIONS = new Set([".wav", ".aiff", ".aif", ".flac", ".ogg"]);
+
+/**
+ * Safely list files with matching extensions inside a workspace directory,
+ * skipping symlinks and restricted directories (.git, dotfiles, etc.).
+ */
+export function listWorkspaceFiles(
+  dirPath: string = ".",
+  extensions: Set<string> = DEFAULT_AUDIO_EXTENSIONS,
+  maxFiles: number = 500
+): WorkspaceFileEntry[] {
+  const { workspaceRoot, fullPath } = resolveSafeWorkspacePath(dirPath || ".", { allowRoot: true });
+  const results: WorkspaceFileEntry[] = [];
+
+  function walk(currentDir: string, depth: number): void {
+    if (depth > 12 || results.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      if (entry.isSymbolicLink()) continue;
+
+      const childPath = join(currentDir, entry.name);
+      const rel = relative(workspaceRoot, childPath);
+      if (hasBlockedSegmentOrTarget(childPath, rel)) continue;
+
+      if (entry.isDirectory()) {
+        walk(childPath, depth + 1);
+      } else if (entry.isFile()) {
+        const ext = extname(entry.name).toLowerCase();
+        if (extensions.has(ext)) {
+          try {
+            const st = lstatSync(childPath);
+            if (!st.isSymbolicLink()) {
+              results.push({
+                relativePath: rel.replace(/\\/g, "/"),
+                absolutePath: childPath,
+                sizeBytes: st.size,
+                extension: ext
+              });
+            }
+          } catch {
+            // ignore unreadable file
+          }
+        }
+      }
+    }
+  }
+
+  walk(fullPath, 0);
+  return results.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 }

@@ -38,13 +38,45 @@ import {
   SKILL_FILE_TOOLS,
   SKILL_FILE_SCHEMAS
 } from "./tools/skillFile.js";
-import { assertSafeSclangCode } from "./utils/sclangSecurity.js";
+import {
+  getLogs,
+  analyzeAudio,
+  setControl,
+  listAudioFiles,
+  loadAudioBuffer,
+  listAndConfigureMidi,
+  OBSERVABILITY_TOOLS,
+  OBSERVABILITY_SCHEMAS
+} from "./tools/observability.js";
+import {
+  manageExtensions,
+  EXTENSION_TOOLS,
+  EXTENSION_SCHEMAS
+} from "./tools/extensions.js";
+import {
+  assertSafeSclangCode,
+  setSessionSecurityCapabilities
+} from "./utils/sclangSecurity.js";
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
   sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
   blockSize: z.number().int().min(1).max(8192).optional().default(64),
   device: z.string().max(256).optional(),
+  outDevice: z.string().max(256).optional(),
+  inDevice: z.string().max(256).optional(),
+  numOutputBusChannels: z.number().int().min(1).max(128).optional().default(2),
+  numInputBusChannels: z.number().int().min(0).max(128).optional().default(2),
+  memSize: z.number().int().min(8192).max(2097152).optional().default(65536),
+  numWireBufs: z.number().int().min(64).max(4096).optional().default(512),
+  numBuffers: z.number().int().min(1024).max(65536).optional().default(2048),
+  maxNodes: z.number().int().min(1024).max(65536).optional().default(2048),
+  useSupernova: z.boolean().optional().default(false),
+  enableLimiter: z.boolean().optional().default(true),
+  limiterThreshold: z.number().finite().min(0.01).max(1.0).optional().default(0.95),
+  allowOSC: z.boolean().optional().default(false),
+  allowQuarks: z.boolean().optional().default(false),
+  allowHID: z.boolean().optional().default(false),
   releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   requireChecksum: z.boolean().optional().default(false)
@@ -58,14 +90,20 @@ const PLAY_CODE_SCHEMA = z.object({
 const STOP_ALL_SCHEMA = z.object({});
 
 const LIST_AND_SET_AUDIO_DEVICE_SCHEMA = z.object({
-  setDevice: z.string().max(256).optional()
+  setDevice: z.string().max(256).optional(),
+  setOutDevice: z.string().max(256).optional(),
+  setInDevice: z.string().max(256).optional()
 });
 
 const EXPORT_WAV_SCHEMA = z.object({
   code: z.string(),
   outputPath: z.string(),
   duration: z.number().finite().positive().max(3600).optional().default(30),
-  sampleRate: z.number().int().min(8000).max(384000).optional().default(48000)
+  sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
+  bitDepth: z.enum(["int16", "int24", "float"]).optional().default("int24"),
+  headerFormat: z.enum(["wav", "aiff", "caf", "flac"]).optional().default("wav"),
+  channels: z.number().int().min(1).max(128).optional(),
+  renderMode: z.enum(["auto", "nrt", "realtime"]).optional().default("auto")
 });
 
 const GET_STATUS_SCHEMA = z.object({});
@@ -82,6 +120,13 @@ const UPDATE_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.UPDATE_SCD_FILE_SCHEMA;
 const PLAY_SCD_FILE_SCHEMA = SCD_FILE_SCHEMAS.PLAY_SCD_FILE_SCHEMA;
 const EXPORT_SCD_TO_WAV_SCHEMA = SCD_FILE_SCHEMAS.EXPORT_SCD_TO_WAV_SCHEMA;
 const ADD_SKILL_FILE_SCHEMA = SKILL_FILE_SCHEMAS.ADD_SKILL_FILE_SCHEMA;
+const GET_LOGS_SCHEMA = OBSERVABILITY_SCHEMAS.GET_LOGS_SCHEMA;
+const ANALYZE_AUDIO_SCHEMA = OBSERVABILITY_SCHEMAS.ANALYZE_AUDIO_SCHEMA;
+const SET_CONTROL_SCHEMA = OBSERVABILITY_SCHEMAS.SET_CONTROL_SCHEMA;
+const LIST_AUDIO_FILES_SCHEMA = OBSERVABILITY_SCHEMAS.LIST_AUDIO_FILES_SCHEMA;
+const LOAD_AUDIO_BUFFER_SCHEMA = OBSERVABILITY_SCHEMAS.LOAD_AUDIO_BUFFER_SCHEMA;
+const LIST_AND_CONFIGURE_MIDI_SCHEMA = OBSERVABILITY_SCHEMAS.LIST_AND_CONFIGURE_MIDI_SCHEMA;
+const MANAGE_EXTENSIONS_SCHEMA = EXTENSION_SCHEMAS.MANAGE_EXTENSIONS_SCHEMA;
 
 const SERVER_INSTRUCTIONS = `
 SuperCollider Headless MCP Server — File-First Music Workflow
@@ -111,14 +156,22 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 
 3. PLAY: When user wants to hear a saved composition:
    → Call play_scd_file — loads from disk, evaluates in live session
+   → Supports workspace-safe '// @include "01_synths.scd"' directives and includeFiles
    → Use stopPrevious: false to layer files (synths.scd + drums.scd + melody.scd)
    → Use stopPrevious: true to replace current sound
 
 4. EXPORT: When user asks to bounce, render, download, or save audio:
-   → Call export_scd_to_wav — robust dual-mode pipeline:
-      - Fast NRT (Score.recordNRT) for pattern-based code
-      - Auto-fallback to server disk recording for ANY code (Tdef, Ndef, Routine, granular, FX)
-   → Returns verified .wav path, size, duration
+   → Call export_scd_to_wav — fast offline NRT (Score & Pattern.asScore) + realtime fallback
+   → Supports WAV/AIFF/CAF/FLAC, mono/stereo/multichannel, and includeFiles
+   → Returns verified file path, size, duration, channels, and render mode
+
+5. OBSERVABILITY, CONTROL & ECOSYSTEM:
+   → get_logs: inspect asynchronous sclang/scsynth output (Poll.kr, late, alloc failed)
+   → analyze_audio: measure live bus or exported file peak/RMS/DC/clipping/centroid
+   → set_control: live node/group/bus/Ndef/tempo/limiter tweaks without rewriting files
+   → list_audio_files & load_audio_buffer: discover & load workspace samples into ~mcpBuffers
+   → list_and_configure_midi: inspect & connect MIDI ports
+   → manage_extensions: install sc3-plugins, Quarks, or register workspace extension paths
 
 === BUILT-IN SYNTHDEFS (always available) ===
 \\warmStrings | \\soloFlute | \\subBass | \\pluckSynth | \\kick | \\snare | \\hihat | \\mcpLimiter
@@ -130,7 +183,7 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 - Use Pmono for mono synths (bass, lead)
 - Use Ppar for parallel composition
 - Stop before redefining: Pdef(\\name).stop
-- Master limiter (\\mcpLimiter) always active on output bus 0
+- Master lookahead limiter (\\mcpLimiter) active by default (toggle via setup_engine or set_control)
 - VERIFY ALL UGEN ARGS WITH inspect_sc_class BEFORE WRITING CODE
 `;
 
@@ -171,14 +224,28 @@ class SuperColliderMCPServer {
       tools: [
         {
           name: "setup_engine",
-          description: "Provision headless SuperCollider runtime (downloads if missing), boot scsynth, and load SynthDef library. Returns sample rate, audio device info, and version.",
+          description: "Provision headless SuperCollider runtime (downloads if missing), boot scsynth or supernova, and load SynthDef library. Supports multichannel I/O, custom memory/buffers, separate input/output devices, optional limiter, and scoped security opt-ins.",
           inputSchema: {
             type: "object",
             properties: {
               forceReprovision: { type: "boolean", description: "Force re-download and re-extract SuperCollider runtime", default: false },
-              sampleRate: { type: "number", description: "Sample rate for scsynth", default: 48000 },
-              blockSize: { type: "number", description: "Block size for scsynth", default: 64 },
-              device: { type: "string", description: "Audio output device name or index" },
+              sampleRate: { type: "number", description: "Sample rate for audio server", default: 48000 },
+              blockSize: { type: "number", description: "Block size for audio server", default: 64 },
+              device: { type: "string", description: "Unified audio device name or index" },
+              outDevice: { type: "string", description: "Audio output device name (overrides device for output)" },
+              inDevice: { type: "string", description: "Audio input device name (overrides device for input)" },
+              numOutputBusChannels: { type: "number", description: "Number of output channels (e.g., 2 for stereo, 4/8/16+ for spatial/Ambisonics)", default: 2 },
+              numInputBusChannels: { type: "number", description: "Number of input channels (0 to disable input)", default: 2 },
+              memSize: { type: "number", description: "Real-time memory size in KB", default: 65536 },
+              numWireBufs: { type: "number", description: "Max interconnect wire buffers", default: 512 },
+              numBuffers: { type: "number", description: "Max server audio buffers", default: 2048 },
+              maxNodes: { type: "number", description: "Max active synth/group nodes", default: 2048 },
+              useSupernova: { type: "boolean", description: "Boot multicore Supernova instead of scsynth (enables ParGroup)", default: false },
+              enableLimiter: { type: "boolean", description: "Enable multichannel lookahead limiter on output bus 0", default: true },
+              limiterThreshold: { type: "number", description: "Limiter peak threshold (0.01..1.0)", default: 0.95 },
+              allowOSC: { type: "boolean", description: "Allow external OSC networking (NetAddr) in evaluated sclang code", default: false },
+              allowQuarks: { type: "boolean", description: "Allow Quarks/LanguageConfig in evaluated sclang code", default: false },
+              allowHID: { type: "boolean", description: "Allow SerialPort/HID/HIDFunc in evaluated sclang code", default: false },
               releaseTag: { type: "string", description: "Optional pinned SuperCollider release tag (e.g., Version-3.13.0)" },
               expectedSha256: { type: "string", description: "Optional expected 64-hex SHA-256 digest for downloaded runtime archive" },
               requireChecksum: { type: "boolean", description: "Fail if no SHA-256 checksum can be verified during download", default: false }
@@ -208,32 +275,38 @@ class SuperColliderMCPServer {
         },
         {
           name: "list_and_set_audio_device",
-          description: "List available audio output devices (ServerOptions.outDevices). Optionally switch device and reboot scsynth.",
+          description: "List available audio output and input devices (ServerOptions.outDevices / inDevices). Optionally switch unified, output, or input device and reboot server.",
           inputSchema: {
             type: "object",
             properties: {
-              setDevice: { type: "string", description: "Device name or index to switch to (optional)" }
+              setDevice: { type: "string", description: "Unified audio device name or index to switch to" },
+              setOutDevice: { type: "string", description: "Output audio device name to switch to" },
+              setInDevice: { type: "string", description: "Input audio device name to switch to" }
             },
             required: []
           }
         },
         {
           name: "export_wav",
-          description: "Render a self-contained SuperCollider pattern/score to a 24-bit WAV file using Non-Real-Time (Score.recordNRT) mode.",
+          description: "Render self-contained SuperCollider code to WAV/AIFF/CAF/FLAC using fast offline NRT (Score/Pattern.asScore) with automatic realtime recording fallback.",
           inputSchema: {
             type: "object",
             properties: {
-              code: { type: "string", description: "SuperCollider pattern/score code to render" },
-              outputPath: { type: "string", description: "Output WAV file path" },
+              code: { type: "string", description: "SuperCollider pattern/score/synth code to render" },
+              outputPath: { type: "string", description: "Output audio file path" },
               duration: { type: "number", description: "Render duration in seconds", default: 30 },
-              sampleRate: { type: "number", description: "Sample rate for rendering", default: 48000 }
+              sampleRate: { type: "number", description: "Sample rate for rendering", default: 48000 },
+              bitDepth: { type: "string", enum: ["int16", "int24", "float"], description: "Sample format", default: "int24" },
+              headerFormat: { type: "string", enum: ["wav", "aiff", "caf", "flac"], description: "Container format", default: "wav" },
+              channels: { type: "number", description: "Output channel count (defaults to active server outputBusChannels)" },
+              renderMode: { type: "string", enum: ["auto", "nrt", "realtime"], description: "Render mode", default: "auto" }
             },
             required: ["code", "outputPath"]
           }
         },
         {
           name: "get_status",
-          description: "Get server status: boot state, CPU load, active synths, loaded SynthDefs, audio device info.",
+          description: "Get server status: boot state, engine (scsynth/supernova), CPU load, active synths, loaded SynthDefs, channels, memory, limiter, and audio devices.",
           inputSchema: {
             type: "object",
             properties: {}
@@ -252,7 +325,9 @@ class SuperColliderMCPServer {
         },
         ...SC_DOCS_TOOLS,
         ...SCD_FILE_TOOLS,
-        ...SKILL_FILE_TOOLS
+        ...SKILL_FILE_TOOLS,
+        ...OBSERVABILITY_TOOLS,
+        ...EXTENSION_TOOLS
       ]
     }));
 
@@ -289,6 +364,20 @@ class SuperColliderMCPServer {
             return await this.handleExportScdToWav(EXPORT_SCD_TO_WAV_SCHEMA.parse(args));
           case "add_skill_file":
             return await this.handleAddSkillFile(ADD_SKILL_FILE_SCHEMA.parse(args));
+          case "get_logs":
+            return this.jsonResponse(await getLogs(GET_LOGS_SCHEMA.parse(args)));
+          case "analyze_audio":
+            return this.jsonResponse(await analyzeAudio(ANALYZE_AUDIO_SCHEMA.parse(args)));
+          case "set_control":
+            return this.jsonResponse(await setControl(SET_CONTROL_SCHEMA.parse(args)));
+          case "list_audio_files":
+            return this.jsonResponse(await listAudioFiles(LIST_AUDIO_FILES_SCHEMA.parse(args)));
+          case "load_audio_buffer":
+            return this.jsonResponse(await loadAudioBuffer(LOAD_AUDIO_BUFFER_SCHEMA.parse(args)));
+          case "list_and_configure_midi":
+            return this.jsonResponse(await listAndConfigureMidi(LIST_AND_CONFIGURE_MIDI_SCHEMA.parse(args)));
+          case "manage_extensions":
+            return this.jsonResponse(await manageExtensions(MANAGE_EXTENSIONS_SCHEMA.parse(args)));
           default:
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
@@ -634,6 +723,12 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleSetupEngine(args: z.infer<typeof SETUP_ENGINE_SCHEMA>) {
+    setSessionSecurityCapabilities({
+      allowOSC: args.allowOSC,
+      allowQuarks: args.allowQuarks,
+      allowHID: args.allowHID
+    });
+
     this.runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,
@@ -642,7 +737,18 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     this.session = await getOrCreateSession(this.runtime, {
       sampleRate: args.sampleRate,
       blockSize: args.blockSize,
-      device: args.device
+      device: args.device,
+      outDevice: args.outDevice,
+      inDevice: args.inDevice,
+      numOutputBusChannels: args.numOutputBusChannels,
+      numInputBusChannels: args.numInputBusChannels,
+      memSize: args.memSize,
+      numWireBufs: args.numWireBufs,
+      numBuffers: args.numBuffers,
+      maxNodes: args.maxNodes,
+      useSupernova: args.useSupernova,
+      enableLimiter: args.enableLimiter,
+      limiterThreshold: args.limiterThreshold
     });
 
     const status = await this.session.getStatus();
@@ -655,6 +761,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
           runtime: {
             sclangPath: this.runtime.sclangPath,
             scsynthPath: this.runtime.scsynthPath,
+            supernovaPath: this.runtime.supernovaPath,
             scDir: this.runtime.scDir,
             version: this.runtime.version,
             isManaged: this.runtime.isManaged,
@@ -711,20 +818,25 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     }
 
     const devices = await this.session.listAudioDevices();
+    let switched: Record<string, string> | undefined;
 
-    let message = `Available audio devices:\n${devices.map((d, i) => `${i}: ${d}`).join("\n")}`;
-
-    if (args.setDevice) {
-      await this.session.setAudioDevice(args.setDevice);
-      message += `\n\nSwitched to device: ${args.setDevice}. Server rebooted.`;
+    if (args.setDevice || args.setOutDevice || args.setInDevice) {
+      await this.session.setAudioDevices({
+        device: args.setDevice,
+        outDevice: args.setOutDevice,
+        inDevice: args.setInDevice
+      });
+      switched = {};
+      if (args.setDevice) switched["device"] = args.setDevice;
+      if (args.setOutDevice) switched["outDevice"] = args.setOutDevice;
+      if (args.setInDevice) switched["inDevice"] = args.setInDevice;
     }
 
-    return {
-      content: [{
-        type: "text",
-        text: message
-      }]
-    };
+    return this.jsonResponse({
+      success: true,
+      ...devices,
+      switched: switched ?? null
+    });
   }
 
   private async handleExportWav(args: z.infer<typeof EXPORT_WAV_SCHEMA>) {
@@ -732,19 +844,22 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
     }
 
-    const outputPath = await this.session.exportWav(args.code, args.outputPath, args.duration, args.sampleRate);
+    const rendered = await this.session.renderAudioFile({
+      code: args.code,
+      outputPath: args.outputPath,
+      duration: args.duration,
+      sampleRate: args.sampleRate,
+      headerFormat: args.headerFormat,
+      sampleFormat: args.bitDepth,
+      channels: args.channels,
+      renderMode: args.renderMode,
+      securityContext: "export_wav"
+    });
 
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          success: true,
-          outputPath,
-          duration: args.duration,
-          sampleRate: args.sampleRate
-        }, null, 2)
-      }]
-    };
+    return this.jsonResponse({
+      success: true,
+      ...rendered
+    });
   }
 
   private async handleGetStatus(args: z.infer<typeof GET_STATUS_SCHEMA>) {
@@ -894,6 +1009,12 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     const result = await exportScdToWav(args);
     return {
       content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+    };
+  }
+
+  private jsonResponse(payload: unknown) {
+    return {
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }]
     };
   }
 

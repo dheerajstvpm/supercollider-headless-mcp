@@ -18,7 +18,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes **14 MCP tools + 5 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, algorithmic composition, and **file-first music workflows**
+5. Exposes **21 MCP tools + 5 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows**
 
 ## 📦 Supported MCP Clients
 
@@ -73,14 +73,20 @@ That's it. The server automatically:
 ## 🛠 Available Tools
 
 ### 1. `setup_engine`
-Provision SuperCollider runtime, boot `scsynth`, load SynthDef library.
+Provision SuperCollider runtime, boot `scsynth` (or multicore `supernova`), load SynthDef library, and configure I/O, memory, limiter, and capability opt-ins.
 
 ```typescript
 await mcp.callTool("setup_engine", {
   forceReprovision: false,  // Force re-download
   sampleRate: 48000,        // Sample rate
   blockSize: 64,            // Block size
-  device: "default"         // Audio device (optional)
+  numOutputBusChannels: 2,  // 2 for stereo, 4/8/16+ for spatial/Ambisonics
+  numInputBusChannels: 2,   // 0 to disable input
+  memSize: 65536,           // Real-time memory in KB (64 MB default)
+  useSupernova: false,      // Boot multicore supernova instead of scsynth
+  enableLimiter: true,      // Lookahead multichannel limiter on bus 0
+  allowOSC: false,          // Opt-in external NetAddr OSC
+  device: "default"         // Or use outDevice / inDevice separately
 });
 ```
 
@@ -320,6 +326,24 @@ await mcp.callTool("add_skill_file", {
 ```
 
 **Returns:** Destination path and bytes written (or `alreadyExists: true` if present and `overwrite` is `false`).
+
+---
+
+### 15. `get_logs` & `analyze_audio` ⭐ NEW
+- **`get_logs`**: Read buffered asynchronous `sclang`/`scsynth` logs emitted between tool calls (`Poll.kr`, `late` warnings, `alloc failed`, `OSCdef`).
+- **`analyze_audio`**: Measure live bus or workspace audio file peak/RMS dBFS, DC offset, clipping, silence, and spectral centroid.
+
+### 16. `set_control` ⭐ NEW
+Real-time updates for `node`, `group`, `bus`, `ndef`, `tempo` (BPM), and `limiter` without rewriting `.scd` files.
+
+### 17. `list_audio_files` & `load_audio_buffer` ⭐ NEW
+Safely discover workspace audio samples (`.wav`, `.aiff`, `.flac`, `.ogg`) and load them into `~mcpBuffers[\key]` (compatible with both live playback and NRT export).
+
+### 18. `list_and_configure_midi` ⭐ NEW
+Initialize `MIDIClient`, list MIDI sources/destinations, connect inputs, and open `MIDIOut` ports into `~mcpMidiOut`.
+
+### 19. `manage_extensions` ⭐ NEW
+List installed extensions/Quarks, install official `sc3-plugins` (`JPverb`, `Greyhole`, `Decimator`, `MdaPiano`, etc.), register workspace extension directories, or install/uninstall Quarks.
 
 ---
 

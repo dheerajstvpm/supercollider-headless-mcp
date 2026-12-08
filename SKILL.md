@@ -124,20 +124,27 @@ await mcp.callTool("export_scd_to_wav", {
 
 | Tool | Purpose |
 |------|---------|
-| `setup_engine` | Provision runtime, boot scsynth, load SynthDef library |
+| `setup_engine` | Provision runtime, boot scsynth/supernova, configure channels/memory/devices/limiter & capabilities |
 | `inspect_sc_class` | **Reflection**: exact class hierarchy, method signatures, arg names, defaults |
 | `lookup_sc_docs` | **Documentation**: official `.schelp` → clean Markdown with examples |
 | `create_scd_file` | Create `.scd` file, auto-evaluate (`autoPlay: true`) |
 | `update_scd_file` | Full replace or surgical search/replace, hot-swap live |
-| `play_scd_file` | Play `.scd` from disk, layerable (`stopPrevious: false`) |
-| `export_scd_to_wav` | Dual-mode render: NRT + server recording fallback |
+| `play_scd_file` | Play `.scd` from disk; supports `// @include "..."`, `includeFiles`, and layering (`stopPrevious: false`) |
+| `export_scd_to_wav` | Dual-mode render (WAV/AIFF/CAF/FLAC, mono/stereo/multichannel): fast NRT (`Score`/`Pattern.asScore`) + realtime fallback |
 | `play_code` | Evaluate arbitrary `sclang` code directly |
-| `stop_all` | Silence all sound (`CmdPeriod.run`) |
-| `list_and_set_audio_device` | List/switch audio devices |
-| `get_status` | Server status: boot, CPU, synths, SynthDefs |
+| `set_control` | Fast live updates to Node, Group, Bus, Ndef, Tempo BPM, or master limiter without rewriting files |
+| `get_logs` | Read buffered asynchronous `sclang`/`scsynth` logs (`Poll.kr`, `late`, `alloc failed`, `OSCdef`) |
+| `analyze_audio` | Measure live bus or workspace audio file peak/RMS dBFS, DC offset, clipping, silence, and spectral centroid |
+| `list_audio_files` | Safely list workspace audio samples (`.wav`, `.aiff`, `.flac`, `.ogg`) |
+| `load_audio_buffer` | Safely load a workspace sample into `~mcpBuffers[\key]` |
+| `list_and_configure_midi` | Initialize `MIDIClient`, list sources/destinations, connect inputs & open `MIDIOut` |
+| `manage_extensions` | List extensions/Quarks, install `sc3-plugins`, register workspace extension paths, install Quarks |
+| `stop_all` | Silence all sound (`CmdPeriod.run`, `Pdef`/`Tdef`/`Ndef`) |
+| `list_and_set_audio_device` | List/switch audio output and input devices |
+| `get_status` | Server status: boot, engine, CPU, synths, SynthDefs, channels, memory, limiter, devices |
 | `check_updates` | Check npm for newer package version |
 | `add_skill_file` | Copy bundled `SKILL.md` into a project directory |
-| `export_wav` | Legacy NRT-only render (use `export_scd_to_wav` instead) |
+| `export_wav` | Direct code render to WAV/AIFF/CAF/FLAC (NRT + realtime fallback) |
 
 ---
 

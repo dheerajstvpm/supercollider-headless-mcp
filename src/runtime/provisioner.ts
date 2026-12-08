@@ -17,6 +17,7 @@ function getArch(): string {
 export interface RuntimeInfo {
   sclangPath: string;
   scsynthPath: string;
+  supernovaPath?: string;
   scDir: string;
   version: string;
   isManaged: boolean;
@@ -40,7 +41,7 @@ const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
 ]);
 const MAX_REDIRECT_HOPS = 5;
 
-function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
+export function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
   const p = getPlatform();
   switch (p) {
     case "win32":
@@ -54,20 +55,24 @@ function getPlatformInfo(): { platform: string; ext: string; extractor: string }
   }
 }
 
-function getArchName(): string {
+export function getArchName(): string {
   const a = getArch();
   return a === "x64" ? "x86_64" : a === "arm64" ? "aarch64" : a;
 }
 
-export function validateGitHubAssetUrl(rawUrl: string): URL {
+export function validateGitHubAssetUrl(
+  rawUrl: string,
+  allowedRepoPrefix: string = "/supercollider/supercollider/"
+): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== "https:") {
     throw new Error(`Refusing non-HTTPS release asset URL: ${parsed.protocol}`);
   }
   const host = parsed.hostname.toLowerCase();
   if (host === "github.com") {
-    if (!parsed.pathname.toLowerCase().startsWith("/supercollider/supercollider/")) {
-      throw new Error(`Refusing github.com URL outside supercollider/supercollider repository: ${parsed.pathname}`);
+    if (!parsed.pathname.toLowerCase().startsWith(allowedRepoPrefix.toLowerCase())) {
+      const repoDisplay = allowedRepoPrefix.replace(/^\/+|\/+$/g, "");
+      throw new Error(`Refusing github.com URL outside ${repoDisplay} repository: ${parsed.pathname}`);
     }
     return parsed;
   }
@@ -77,12 +82,13 @@ export function validateGitHubAssetUrl(rawUrl: string): URL {
   return parsed;
 }
 
-async function fetchGitHubAssetWithValidatedRedirects(
+export async function fetchGitHubAssetWithValidatedRedirects(
   url: string,
   timeoutMs: number,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  allowedRepoPrefix: string = "/supercollider/supercollider/"
 ): Promise<Response> {
-  let currentUrl = validateGitHubAssetUrl(url).toString();
+  let currentUrl = validateGitHubAssetUrl(url, allowedRepoPrefix).toString();
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
     const response = await fetch(currentUrl, {
       headers,
@@ -94,7 +100,7 @@ async function fetchGitHubAssetWithValidatedRedirects(
       if (!location) {
         throw new Error(`Redirect response (${response.status}) missing Location header`);
       }
-      currentUrl = validateGitHubAssetUrl(new URL(location, currentUrl).toString()).toString();
+      currentUrl = validateGitHubAssetUrl(new URL(location, currentUrl).toString(), allowedRepoPrefix).toString();
       continue;
     }
     return response;
@@ -118,7 +124,7 @@ function extractSafeArchiveName(assetUrl: string, plt: string): string {
   return name;
 }
 
-function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir): void {
+export function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir): void {
   const resolvedRoot = resolve(rootDir);
   const entries = readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -265,9 +271,9 @@ export function validateTarEntries(listingOutput: string): void {
   }
 }
 
-async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
-  switch (plt) {
-    case "windows": {
+export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
+  if (/\.zip$/i.test(archivePath)) {
+    if (plt === "windows") {
       const escapedArchive = archivePath.replace(/'/g, "''");
       const escapedDest = destDir.replace(/'/g, "''");
       execFileSync(
@@ -280,8 +286,17 @@ async function extractArchive(archivePath: string, destDir: string, plt: string)
         ],
         { stdio: "pipe" }
       );
-      break;
+      return;
     }
+    if (plt === "macos") {
+      execFileSync("ditto", ["-xk", archivePath, destDir], { stdio: "pipe" });
+      return;
+    }
+    execFileSync("unzip", ["-q", "-o", archivePath, "-d", destDir], { stdio: "pipe" });
+    return;
+  }
+
+  switch (plt) {
     case "macos": {
       const mountPoint = mkdtempSync(join(tmpdir(), "supercollider-dmg-"));
       try {
@@ -350,7 +365,7 @@ function pruneBloat(scDir: string): void {
   }
 }
 
-function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string; resolvedDir: string } | null {
+function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string; supernova?: string; resolvedDir: string } | null {
   const plt = process.platform;
   const candidateDirs: string[] = [];
 
@@ -369,8 +384,14 @@ function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string;
     for (const dir of candidateDirs) {
       const sclangPath = join(dir, "sclang.exe");
       const scsynthPath = join(dir, "scsynth.exe");
+      const supernovaPath = join(dir, "supernova.exe");
       if (existsSync(sclangPath) && existsSync(scsynthPath)) {
-        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: dir === join(scDir, "bin") ? scDir : dir };
+        return {
+          sclang: sclangPath,
+          scsynth: scsynthPath,
+          supernova: existsSync(supernovaPath) ? supernovaPath : undefined,
+          resolvedDir: dir === join(scDir, "bin") ? scDir : dir
+        };
       }
     }
   } else if (plt === "darwin") {
@@ -382,8 +403,14 @@ function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string;
     for (const dir of candidateDirs) {
       const sclangPath = join(dir, "sclang");
       const scsynthPath = join(dir, "scsynth");
+      const supernovaPath = join(dir, "supernova");
       if (existsSync(sclangPath) && existsSync(scsynthPath)) {
-        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: scDir };
+        return {
+          sclang: sclangPath,
+          scsynth: scsynthPath,
+          supernova: existsSync(supernovaPath) ? supernovaPath : undefined,
+          resolvedDir: scDir
+        };
       }
     }
   } else {
@@ -391,8 +418,14 @@ function findSCLangAndSCSynth(scDir: string): { sclang: string; scsynth: string;
     for (const dir of candidateDirs) {
       const sclangPath = join(dir, "sclang");
       const scsynthPath = join(dir, "scsynth");
+      const supernovaPath = join(dir, "supernova");
       if (existsSync(sclangPath) && existsSync(scsynthPath)) {
-        return { sclang: sclangPath, scsynth: scsynthPath, resolvedDir: dir === join(scDir, "bin") ? scDir : dir };
+        return {
+          sclang: sclangPath,
+          scsynth: scsynthPath,
+          supernova: existsSync(supernovaPath) ? supernovaPath : undefined,
+          resolvedDir: dir === join(scDir, "bin") ? scDir : dir
+        };
       }
     }
   }
@@ -426,6 +459,7 @@ function resolveEnvRuntime(envPath: string): RuntimeInfo | null {
       return {
         sclangPath: found.sclang,
         scsynthPath: found.scsynth,
+        supernovaPath: found.supernova,
         scDir: found.resolvedDir,
         version: getVersion(found.sclang),
         isManaged: false
@@ -481,6 +515,7 @@ function checkSystemInstallations(): RuntimeInfo | null {
       return {
         sclangPath: found.sclang,
         scsynthPath: found.scsynth,
+        supernovaPath: found.supernova,
         scDir: found.resolvedDir,
         version: getVersion(found.sclang),
         isManaged: false
@@ -502,6 +537,7 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
       return {
         sclangPath: found.sclang,
         scsynthPath: found.scsynth,
+        supernovaPath: found.supernova,
         scDir: found.resolvedDir,
         version: getVersion(found.sclang),
         isManaged: true
@@ -522,7 +558,7 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
   mkdirSync(runtimeDir, { recursive: true });
 
   let integrity: { sha256: string; checksumVerified: boolean; integrityWarning?: string };
-  let found: { sclang: string; scsynth: string; resolvedDir: string } | null = null;
+  let found: { sclang: string; scsynth: string; supernova?: string; resolvedDir: string } | null = null;
 
   try {
     const release = await fetchRelease(options.releaseTag);
@@ -553,6 +589,7 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
   return {
     sclangPath: found.sclang,
     scsynthPath: found.scsynth,
+    supernovaPath: found.supernova,
     scDir: found.resolvedDir,
     version: getVersion(found.sclang),
     isManaged: true,

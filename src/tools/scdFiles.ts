@@ -1,7 +1,14 @@
 import { z } from "zod";
-import { join, dirname, basename, relative } from "node:path";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
-import { SCSession, getGlobalSession, escapeSclangString, toSclangPath } from "../engine/scSession.js";
+import { dirname, basename, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  SCSession,
+  getGlobalSession,
+  escapeSclangString,
+  AudioHeaderFormat,
+  AudioSampleFormat,
+  RenderMode
+} from "../engine/scSession.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
 
@@ -27,15 +34,20 @@ const UPDATE_SCD_FILE_SCHEMA = z.object({
 
 const PLAY_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Path to .scd file to play"),
-  stopPrevious: z.boolean().optional().default(false).describe("Stop previous sound before playing (CmdPeriod.run)")
+  stopPrevious: z.boolean().optional().default(false).describe("Stop previous sound before playing (CmdPeriod.run)"),
+  includeFiles: z.array(z.string()).optional().describe("Optional dependency .scd files to evaluate before this file (e.g., ['01_synths.scd'])")
 });
 
 const EXPORT_SCD_TO_WAV_SCHEMA = z.object({
   filePath: z.string().describe("Input .scd file path"),
-  outputWavPath: z.string().optional().describe("Output WAV path (defaults to <filename>.wav next to .scd)"),
+  outputWavPath: z.string().optional().describe("Output audio file path (defaults to <filename>.<format> next to .scd)"),
   durationSeconds: z.number().finite().positive().max(3600).describe("Render duration in seconds"),
   sampleRate: z.number().int().min(8000).max(384000).optional().default(48000).describe("Sample rate for rendering"),
-  bitDepth: z.enum(["int16", "int24", "float"]).optional().default("int24").describe("Sample format for WAV")
+  bitDepth: z.enum(["int16", "int24", "float"]).optional().default("int24").describe("Sample format"),
+  headerFormat: z.enum(["wav", "aiff", "caf", "flac"]).optional().default("wav").describe("Audio container format"),
+  channels: z.number().int().min(1).max(128).optional().describe("Output channel count (defaults to active server outputBusChannels)"),
+  renderMode: z.enum(["auto", "nrt", "realtime"]).optional().default("auto").describe("'auto' uses fast offline Score/Pattern NRT when possible with realtime fallback; 'nrt' forces offline NRT; 'realtime' forces live server recording"),
+  includeFiles: z.array(z.string()).optional().describe("Optional dependency .scd files to include before rendering (e.g., ['01_synths.scd'])")
 });
 
 function formatScdCode(code: string): string {
@@ -60,6 +72,71 @@ async function ensureSession(): Promise<SCSession> {
     throw new Error("SuperCollider engine not running. Call setup_engine first.");
   }
   return session;
+}
+
+/**
+ * Resolve workspace-contained `// @include "path.scd"` directives and explicit `includeFiles`
+ * safely, preventing path escape, symlinks, and circular includes.
+ */
+function resolveScdWithIncludes(
+  entryFullPath: string,
+  entryCode: string,
+  explicitIncludes: string[] = [],
+  contextLabel: string = "scd",
+  visited: Set<string> = new Set([entryFullPath])
+): string {
+  const chunks: string[] = [];
+
+  const loadInclude = (rawIncPath: string, baseDir: string): void => {
+    const candidate = rawIncPath.startsWith("/") || /^[A-Za-z]:/.test(rawIncPath)
+      ? rawIncPath
+      : resolve(baseDir, rawIncPath);
+    let safe;
+    try {
+      safe = resolveSafeWorkspacePath(candidate, { ensureExtension: ".scd" });
+    } catch {
+      safe = resolveSafeWorkspacePath(rawIncPath, { ensureExtension: ".scd" });
+    }
+    if (visited.has(safe.fullPath)) {
+      return;
+    }
+    if (!existsSync(safe.fullPath)) {
+      throw new Error(`Included .scd file not found: ${safe.relativePath}`);
+    }
+    assertNotSymlink(safe.fullPath);
+    visited.add(safe.fullPath);
+    const incCode = readFileSync(safe.fullPath, "utf-8");
+    assertSafeSclangCode(incCode, `${contextLabel} include (${safe.relativePath})`);
+    chunks.push(resolveScdWithIncludes(safe.fullPath, incCode, [], contextLabel, visited));
+  };
+
+  for (const inc of explicitIncludes) {
+    loadInclude(inc, dirname(entryFullPath));
+  }
+
+  const lines = entryCode.split(/\r?\n/);
+  const bodyLines: string[] = [];
+  for (const line of lines) {
+    const match = line.match(/^\s*\/\/\s*@include\s+["']([^"']+)["']\s*;?\s*$/);
+    if (match) {
+      loadInclude(match[1]!, dirname(entryFullPath));
+    } else {
+      bodyLines.push(line);
+    }
+  }
+
+  const body = bodyLines.join("\n").trim();
+  if (chunks.length === 0) {
+    return body;
+  }
+
+  const ensureTerminated = (s: string): string => {
+    const t = s.trim();
+    if (!t) return t;
+    return t.endsWith(";") ? t : `${t};`;
+  };
+
+  return [...chunks.map(ensureTerminated), body].filter(Boolean).join("\ns.sync;\n");
 }
 
 /**
@@ -122,8 +199,9 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
+    const resolvedCode = resolveScdWithIncludes(filePath, formattedCode, [], `create_scd_file (${relPath})`);
     const session = await ensureSession();
-    const result = await session.evaluate(buildSafePlaybackCode(formattedCode));
+    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
     playResult = {
       output: result.output,
       error: result.error,
@@ -171,8 +249,9 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
+    const resolvedCode = resolveScdWithIncludes(filePath, newCode, [], `update_scd_file (${relPath})`);
     const session = await ensureSession();
-    const result = await session.evaluate(buildSafePlaybackCode(newCode));
+    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
     playResult = {
       output: result.output,
       error: result.error,
@@ -199,8 +278,14 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
   }
 
   assertNotSymlink(filePath);
-  const code = readFileSync(filePath, "utf-8");
-  assertSafeSclangCode(code, `play_scd_file (${relPath})`);
+  const rawCode = readFileSync(filePath, "utf-8");
+  assertSafeSclangCode(rawCode, `play_scd_file (${relPath})`);
+  const resolvedCode = resolveScdWithIncludes(
+    filePath,
+    rawCode,
+    args.includeFiles ?? [],
+    `play_scd_file (${relPath})`
+  );
 
   const session = await ensureSession();
 
@@ -208,7 +293,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
     await session.stopAll();
   }
 
-  const result = await session.evaluate(buildSafePlaybackCode(code));
+  const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
 
   return {
     success: result.error === null,
@@ -219,7 +304,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
   };
 }
 
-function sampleFormatToSc(bitDepth: string): string {
+function sampleFormatToSc(bitDepth: string): AudioSampleFormat {
   switch (bitDepth) {
     case "int16": return "int16";
     case "int24": return "int24";
@@ -237,163 +322,64 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     throw new Error(`Input .scd file not found: ${relPath}`);
   }
 
+  const headerFormat: AudioHeaderFormat = (args.headerFormat ?? "wav") as AudioHeaderFormat;
+  const defaultExt = headerFormat === "aiff" ? ".aiff" : headerFormat === "caf" ? ".caf" : headerFormat === "flac" ? ".flac" : ".wav";
+
   let outputWavPath = args.outputWavPath;
   if (!outputWavPath) {
     const baseName = basename(filePath, ".scd");
     const dir = dirname(filePath);
-    outputWavPath = join(dir, `${baseName}.wav`);
+    outputWavPath = resolve(dir, `${baseName}${defaultExt}`);
   } else {
-    outputWavPath = resolveSafeWorkspacePath(outputWavPath, { ensureExtension: ".wav" }).fullPath;
+    outputWavPath = resolveSafeWorkspacePath(outputWavPath, {
+      ensureExtension: defaultExt,
+      allowedExtensions: [".wav", ".aiff", ".aif", ".caf", ".flac"]
+    }).fullPath;
   }
 
   assertNotSymlink(filePath);
   let scdCode = readFileSync(filePath, "utf-8");
   assertSafeSclangCode(scdCode, `export_scd_to_wav (${relPath})`);
+  scdCode = resolveScdWithIncludes(
+    filePath,
+    scdCode,
+    args.includeFiles ?? [],
+    `export_scd_to_wav (${relPath})`
+  );
 
-  const session = await ensureSession();
-
-  assertNotSymlink(outputWavPath);
   if (/SynthDef\s*\(/.test(scdCode) && !/s\.sync/.test(scdCode)) {
     scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
 
-  const outputDir = dirname(outputWavPath);
-  if (!existsSync(outputDir)) {
-    mkdirSync(outputDir, { recursive: true });
-  }
+  const session = await ensureSession();
+  const rendered = await session.renderAudioFile({
+    code: scdCode,
+    outputPath: outputWavPath,
+    duration: args.durationSeconds,
+    sampleRate: args.sampleRate,
+    headerFormat,
+    sampleFormat: sampleFormatToSc(args.bitDepth || "int24"),
+    channels: args.channels,
+    renderMode: (args.renderMode ?? "auto") as RenderMode,
+    securityContext: `export_scd_to_wav (${relPath})`
+  });
 
-  const sclangWavPath = toSclangPath(outputWavPath);
-  const sclangOscPath = toSclangPath(join(outputDir, `${basename(outputWavPath, ".wav")}_nrt.osc`));
-  const escapedCode = escapeSclangString(scdCode);
-  const sampleFormat = sampleFormatToSc(args.bitDepth || "int24");
-  const duration = args.durationSeconds;
-
-  const exportScript = `
-var filePath = "${sclangWavPath}";
-var oscPath = "${sclangOscPath}";
-var sampleRate = ${args.sampleRate};
-var sampleFormat = "${sampleFormat}";
-var dur = ${duration};
-var cond = Condition.new;
-var nrtDone = false;
-var userFn, userResult = nil;
-var exportError = nil;
-
-s.waitForBoot({
-  s.sync;
-  userFn = "${escapedCode}".compile;
-  if (userFn.isNil) {
-    exportError = "Syntax error in .scd file";
-    cond.unhang;
-  } {
-    // Attempt NRT only if the file appears to construct a Score object
-    try {
-      var peekCode = "${escapedCode}";
-      if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
-        userResult = userFn.value;
-        if (userResult.isKindOf(Score)) {
-          var nrtCond = Condition.new;
-          var opts = ServerOptions.new.numOutputBusChannels_(2).sampleRate_(sampleRate);
-          Score.recordNRT(
-            userResult.score,
-            oscPath,
-            filePath,
-            sampleRate: sampleRate,
-            headerFormat: "wav",
-            sampleFormat: sampleFormat,
-            options: opts,
-            duration: dur,
-            action: { nrtCond.unhang; }
-          );
-          nrtCond.hang;
-          if (File.exists(oscPath)) { File.delete(oscPath); };
-          if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
-            nrtDone = true;
-            "NRT_RENDER_SUCCESS".postln;
-          };
-        };
-      };
-    } { |e|
-      ("NRT_FAILED: " ++ e.errorString).postln;
-    };
-
-    if (nrtDone.not) {
-      // Universal timed server disk recording (works for SynthDef, Pdef, Tdef, Ndef, Routine, FX)
-      "FALLBACK_TO_SERVER_RECORDING".postln;
-      Pdef.all.do(_.stop);
-      s.defaultGroup.freeAll;
-      s.sync;
-
-      s.recHeaderFormat = "wav";
-      s.recSampleFormat = sampleFormat;
-      s.prepareForRecord(filePath);
-      s.sync;
-      s.record;
-      s.sync;
-
-      try {
-        userFn.value;
-        s.sync;
-      } { |e|
-        exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
-      };
-
-      dur.wait;
-      s.stopRecording;
-      Pdef.all.do(_.stop);
-      s.defaultGroup.freeAll;
-      0.5.wait;
-      s.sync;
-      "SERVER_RECORDING_COMPLETE".postln;
-    };
-
-    if (File.exists(filePath)) {
-      ("EXPORT_VERIFIED: " ++ filePath ++ " (" ++ File.fileSize(filePath) ++ " bytes)").postln;
-    } {
-      "EXPORT_FAILED: file not created".postln;
-    };
-    cond.unhang;
-  };
-});
-cond.hang;
-if (exportError.notNil) { Error(exportError).throw; };
-filePath;
-`;
-
-  const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
-  const result = await session.evaluate(exportScript, timeoutMs);
-
-  // Brief pause to ensure OS file handle flush is visible to statSync
-  await new Promise(resolve => setTimeout(resolve, 300));
-
-  let fileSize = 0;
-  let verified = false;
-  if (existsSync(outputWavPath)) {
-    const stats = statSync(outputWavPath);
-    fileSize = stats.size;
-    verified = fileSize > 44; // Must exceed 44-byte WAV header
-  }
-
-  if (!verified) {
-    throw new Error(
-      `Export failed: output file not created or empty at ${outputWavPath}` +
-      (result.error ? ` (${result.error})` : "")
-    );
-  }
-
-  const relOutputPath = relative(workspaceRoot, outputWavPath);
+  const relOutputPath = relative(workspaceRoot, rendered.outputPath);
 
   return {
     success: true,
     inputFile: relPath,
     outputFile: relOutputPath,
-    absoluteOutputPath: outputWavPath,
-    fileSizeBytes: fileSize,
-    durationSeconds: duration,
-    sampleRate: args.sampleRate,
-    bitDepth: args.bitDepth || "int24",
-    sclangOutput: result.output,
-    sclangError: result.error
+    absoluteOutputPath: rendered.outputPath,
+    fileSizeBytes: rendered.fileSizeBytes,
+    durationSeconds: rendered.duration,
+    sampleRate: rendered.sampleRate,
+    bitDepth: rendered.sampleFormat,
+    headerFormat: rendered.headerFormat,
+    channels: rendered.channels,
+    usedMode: rendered.usedMode,
+    sclangOutput: rendered.sclangOutput,
+    sclangError: rendered.sclangError
   };
 }
 
@@ -429,27 +415,32 @@ export const SCD_FILE_TOOLS = [
   },
   {
     name: "play_scd_file",
-    description: "Play a .scd file from disk in the live sclang session. Supports layering multiple files (synths.scd + drums.scd + melody.scd) or stopping previous sound first.",
+    description: "Play a .scd file from disk in the live sclang session. Supports workspace-safe '// @include \"...\"' directives, explicit includeFiles dependencies, and layering multiple files.",
     inputSchema: {
       type: "object",
       properties: {
         filePath: { type: "string", description: "Path to .scd file to play" },
-        stopPrevious: { type: "boolean", description: "Stop previous sound before playing (CmdPeriod.run)", default: false }
+        stopPrevious: { type: "boolean", description: "Stop previous sound before playing (CmdPeriod.run)", default: false },
+        includeFiles: { type: "array", items: { type: "string" }, description: "Optional dependency .scd files to evaluate before this file" }
       },
       required: ["filePath"]
     }
   },
   {
     name: "export_scd_to_wav",
-    description: "Render any .scd file to WAV using robust dual-mode pipeline: 1) Fast NRT (Score.recordNRT) for Score-based code, 2) Automatic fallback to timed server disk recording for arbitrary code (SynthDef, Pdef, Tdef, Ndef, Routine, granular, FX chains).",
+    description: "Render any .scd file to WAV/AIFF/CAF/FLAC (mono, stereo, or multichannel) using fast offline NRT (Score/Pattern.asScore) with automatic fallback to timed server disk recording. Supports '// @include' and includeFiles.",
     inputSchema: {
       type: "object",
       properties: {
         filePath: { type: "string", description: "Input .scd file path" },
-        outputWavPath: { type: "string", description: "Output WAV path (defaults to <filename>.wav next to .scd)" },
+        outputWavPath: { type: "string", description: "Output audio path (defaults to <filename>.<format> next to .scd)" },
         durationSeconds: { type: "number", description: "Render duration in seconds" },
         sampleRate: { type: "number", description: "Sample rate for rendering", default: 48000 },
-        bitDepth: { type: "string", enum: ["int16", "int24", "float"], description: "Sample format for WAV", default: "int24" }
+        bitDepth: { type: "string", enum: ["int16", "int24", "float"], description: "Sample format", default: "int24" },
+        headerFormat: { type: "string", enum: ["wav", "aiff", "caf", "flac"], description: "Container format", default: "wav" },
+        channels: { type: "number", description: "Output channel count (defaults to active server outputBusChannels)" },
+        renderMode: { type: "string", enum: ["auto", "nrt", "realtime"], description: "Render mode: auto, nrt, or realtime", default: "auto" },
+        includeFiles: { type: "array", items: { type: "string" }, description: "Optional dependency .scd files to include before rendering" }
       },
       required: ["filePath", "durationSeconds"]
     }
