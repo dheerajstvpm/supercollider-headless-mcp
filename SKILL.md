@@ -139,6 +139,7 @@ await mcp.callTool("export_scd_to_wav", {
 | `load_audio_buffer` | Safely load a workspace sample into `~mcpBuffers[\key]` |
 | `list_and_configure_midi` | Initialize `MIDIClient`, list sources/destinations, connect inputs & open `MIDIOut` |
 | `manage_extensions` | List extensions/Quarks, install `sc3-plugins`, register workspace extension paths, install Quarks |
+| `learn_supercollider` | Interactive curriculum, runnable starter `.scd` lessons, sound recipes, and official Tutorial/Guide index |
 | `stop_all` | Silence all sound (`CmdPeriod.run`, `Pdef`/`Tdef`/`Ndef`) |
 | `list_and_set_audio_device` | List/switch audio output and input devices |
 | `get_status` | Server status: boot, engine, CPU, synths, SynthDefs, channels, memory, limiter, devices |
@@ -172,6 +173,8 @@ await mcp.callTool("export_scd_to_wav", {
 | `compose_track` | Generate complete multi-track composition |
 | `design_synth` | Design custom SynthDef with best practices |
 | `create_song_project` | Scaffold 3-file `.scd` project structure |
+| `learn_supercollider` | Interactive, audible step-by-step SuperCollider lessons |
+| `sound_recipe` | Deconstruct any target sound into a commented, live-tweakable `.scd` recipe |
 
 ---
 
@@ -195,8 +198,18 @@ my-song/
 - Use `Pmono` for monophonic synths (bass, lead)
 - Use `Ppar` for parallel pattern composition
 - Stop before redefining: `Pdef(\name).stop`
-- Master limiter (`\mcpLimiter`) always active on output bus 0
+- Master lookahead limiter (`\mcpLimiter`) is active on output bus 0 by default (toggle via `setup_engine` or `set_control`)
 - **VERIFY ALL UGEN ARGS WITH `inspect_sc_class` BEFORE WRITING CODE**
+
+### Sandbox Rules & Safe Alternatives (Important)
+
+By default, `sclang` static security blocks `File`, `PathName`, `Archive`, `loadRelative`, `executeFile`, `NetAddr`, `Quarks`, `LanguageConfig`, `HID`, `SerialPort`, `perform`, and `unixCmd`/`Pipe`. Always use the safe MCP equivalents instead:
+
+- **Multi-file `.scd` projects**: Use `// @include "01_synths.scd"` or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` instead of `loadRelative` / `executeFile`.
+- **Sample loading**: Place audio files in the workspace, discover them with `list_audio_files`, and load them via `load_audio_buffer` into `~mcpBuffers[\key]` instead of `PathName` / `File`.
+- **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `add_include_path`, `install_quark`) instead of `Quarks.install` or `LanguageConfig`.
+- **Opt-in capabilities**: If the user explicitly needs `NetAddr` (OSC), direct `Quarks`/`LanguageConfig`, or `HID`/`SerialPort`, enable `allowOSC: true`, `allowQuarks: true`, or `allowHID: true` in `setup_engine` (or tell them to set `SUPERCOLLIDER_MCP_ALLOW_OSC=true` / `QUARKS=true` / `HID=true` in their MCP config). Only recommend `SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true` if they need arbitrary `File`/`PathName`/`executeFile`.
+- **Teaching users**: Use `learn_supercollider` (and `lookup_sc_docs` on `Guides/` or `Tutorials/`) to give hands-on, audible lessons and runnable recipes.
 
 ---
 

@@ -16,6 +16,7 @@ import { validateGitHubAssetUrl } from "../dist/runtime/provisioner.js";
 import { SCSession } from "../dist/engine/scSession.js";
 import { playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
+import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
 
 describe("scoped security capabilities", () => {
   afterEach(() => {
@@ -175,5 +176,35 @@ describe("SCSession log ring buffer & sc3-plugins URL validation", () => {
         ),
       /outside/
     );
+  });
+});
+
+describe("learn_supercollider curriculum & recipes", () => {
+  it("returns curriculum overview and safe runnable lessons/recipes", async () => {
+    const overview = await learnSuperCollider({ topic: "overview" });
+    assert.equal(overview.success, true);
+    assert.equal(overview.mode, "curriculum_overview");
+    assert.ok(Array.isArray(overview.curriculum) && overview.curriculum.length === 7);
+
+    for (const topic of LEARNING_TOPICS) {
+      if (topic === "overview" || topic === "sound_recipes") continue;
+      const res = await learnSuperCollider({ topic });
+      assert.equal(res.mode, "lesson");
+      assert.ok(res.lesson);
+      assert.doesNotThrow(() => assertSafeSclangCode(res.lesson!.runnableExample.code, `lesson ${topic}`));
+    }
+
+    const recipesRes = await learnSuperCollider({ topic: "sound_recipes" });
+    assert.equal(recipesRes.mode, "sound_recipes");
+    assert.ok(recipesRes.recipes && recipesRes.recipes.length >= 4);
+    for (const recipe of recipesRes.recipes!) {
+      assert.doesNotThrow(() => assertSafeSclangCode(recipe.code, `recipe ${recipe.name}`));
+    }
+  });
+
+  it("matches sound/music goals to recipes and lessons", async () => {
+    const res = await learnSuperCollider({ topic: "overview", goal: "acid bass" });
+    assert.equal(res.mode, "goal_search");
+    assert.ok(res.matchingRecipes && res.matchingRecipes.some(r => r.name.includes("303")));
   });
 });

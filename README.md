@@ -18,7 +18,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes **21 MCP tools + 5 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows**
+5. Exposes **22 MCP tools + 7 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, interactive SuperCollider learning, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows**
 
 ## 📦 Supported MCP Clients
 
@@ -345,6 +345,20 @@ Initialize `MIDIClient`, list MIDI sources/destinations, connect inputs, and ope
 ### 19. `manage_extensions` ⭐ NEW
 List installed extensions/Quarks, install official `sc3-plugins` (`JPverb`, `Greyhole`, `Decimator`, `MdaPiano`, etc.), register workspace extension directories, or install/uninstall Quarks.
 
+### 20. `learn_supercollider` ⭐ NEW
+Interactive SuperCollider curriculum, ready-to-tweak sound recipes (303 acid bass, granular cloud, Karplus-Strong pluck, supersaw pad, FM bell), runnable starter `.scd` code, and an index of official HelpSource Tutorials & Guides.
+
+```typescript
+// Browse curriculum overview
+await mcp.callTool("learn_supercollider", { topic: "overview" });
+
+// Dive into a specific module ('fundamentals', 'synthesis', 'patterns', 'effects_routing', 'sampling', 'spatial', 'live_coding', 'sound_recipes')
+await mcp.callTool("learn_supercollider", { topic: "synthesis" });
+
+// Search by musical goal
+await mcp.callTool("learn_supercollider", { goal: "acid bass" });
+```
+
 ---
 
 ## 🎵 Built-in SynthDef Library
@@ -421,6 +435,26 @@ await mcp.getPrompt("create_song_project", {
   style: "ambient",
   bpm: "80",
   key: "D minor"
+});
+```
+
+### `learn_supercollider` ⭐ NEW
+Start an interactive, hands-on SuperCollider lesson with live audible `.scd` examples and guided parameter experiments.
+
+```typescript
+await mcp.getPrompt("learn_supercollider", {
+  topic: "synthesis",         // overview, fundamentals, synthesis, patterns, effects_routing, sampling, spatial, live_coding, sound_recipes
+  level: "beginner"           // beginner, intermediate, advanced
+});
+```
+
+### `sound_recipe` ⭐ NEW
+Break down how to synthesize and compose any sound you imagine, build a commented `.scd` file, play it, and highlight parameters to tweak live.
+
+```typescript
+await mcp.getPrompt("sound_recipe", {
+  soundDescription: "shimmering granular rain pad",
+  style: "ambient"
 });
 ```
 
@@ -512,13 +546,39 @@ LLM: → export_scd_to_wav("song/03_arrangement.scd", durationSeconds: 120)
 
 ---
 
-## 🔧 Advanced Usage
+## 🔒 Sandbox, Safe Alternatives & Opt-In Capabilities
 
-### Environment Variables
+For safety when an LLM runs `sclang`, the server runs a static security guard (`sclangSecurity.ts`) and workspace path guard (`pathSecurity.ts`) by default. You can still build full tracks, sample libraries, multi-file projects, and extensions without disabling the sandbox:
+
+### 1. Out-of-the-Box Safe Workflows (No Flags Needed)
+| What you want to do | Blocked primitive | Use this instead |
+|---------------------|-------------------|------------------|
+| Split songs into multiple `.scd` files | `loadRelative`, `executeFile` | Add `// @include "01_synths.scd"` in your `.scd` file or pass `includeFiles` to `play_scd_file` / `export_scd_to_wav` |
+| Scan & load audio samples | `PathName`, `File` | Put samples in your workspace, list them with `list_audio_files`, and load via `load_audio_buffer` into `~mcpBuffers[\key]` |
+| Install `sc3-plugins` or Quarks | `Quarks`, `LanguageConfig` | Call `manage_extensions` (`install_sc3_plugins`, `add_include_path`, `install_quark`) |
+| Offline NRT audio export | `Score.recordNRT`, `prepareForRecord` | Call `export_scd_to_wav` or `export_wav` (`renderMode: "auto"` or `"nrt"`) |
+
+### 2. Scoped Opt-Ins (OSC, Quarks, Hardware)
+To enable specific capabilities without disabling the rest of the sandbox, either pass flags to `setup_engine` (`allowOSC: true`, `allowQuarks: true`, `allowHID: true`) **or** set environment variables in your MCP client config:
 
 | Variable | Description |
 |----------|-------------|
-| `SUPERCOLLIDER_PATH` | Override auto-detected sclang path |
+| `SUPERCOLLIDER_PATH` | Override auto-detected `sclang` path |
+| `SUPERCOLLIDER_MCP_WORKSPACE` | Override workspace root used for `.scd`, sample, and audio export paths |
+| `SUPERCOLLIDER_MCP_ALLOW_OSC` | Set `true` to allow `NetAddr` external OSC networking |
+| `SUPERCOLLIDER_MCP_ALLOW_QUARKS` | Set `true` to allow `Quarks` / `LanguageConfig` in evaluated `sclang` code |
+| `SUPERCOLLIDER_MCP_ALLOW_HID` | Set `true` to allow `SerialPort` / `HID` / `HIDFunc` hardware input |
+| `SUPERCOLLIDER_MCP_ALLOW_UNSAFE` | Set `true` to disable `sclang` static code checks completely (for trusted local scripts using `File`, `PathName`, `executeFile`, etc.) |
+
+Example MCP client `env` block:
+```json
+{
+  "env": {
+    "SUPERCOLLIDER_MCP_WORKSPACE": "/path/to/my-music-project",
+    "SUPERCOLLIDER_MCP_ALLOW_OSC": "true"
+  }
+}
+```
 
 ### Runtime Location
 

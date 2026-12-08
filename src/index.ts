@@ -54,6 +54,11 @@ import {
   EXTENSION_SCHEMAS
 } from "./tools/extensions.js";
 import {
+  learnSuperCollider,
+  LEARNING_TOOLS,
+  LEARNING_SCHEMAS
+} from "./tools/learning.js";
+import {
   assertSafeSclangCode,
   setSessionSecurityCapabilities
 } from "./utils/sclangSecurity.js";
@@ -127,6 +132,7 @@ const LIST_AUDIO_FILES_SCHEMA = OBSERVABILITY_SCHEMAS.LIST_AUDIO_FILES_SCHEMA;
 const LOAD_AUDIO_BUFFER_SCHEMA = OBSERVABILITY_SCHEMAS.LOAD_AUDIO_BUFFER_SCHEMA;
 const LIST_AND_CONFIGURE_MIDI_SCHEMA = OBSERVABILITY_SCHEMAS.LIST_AND_CONFIGURE_MIDI_SCHEMA;
 const MANAGE_EXTENSIONS_SCHEMA = EXTENSION_SCHEMAS.MANAGE_EXTENSIONS_SCHEMA;
+const LEARN_SUPERCOLLIDER_SCHEMA = LEARNING_SCHEMAS.LEARN_SUPERCOLLIDER_SCHEMA;
 
 const SERVER_INSTRUCTIONS = `
 SuperCollider Headless MCP Server — File-First Music Workflow
@@ -172,6 +178,17 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
    → list_audio_files & load_audio_buffer: discover & load workspace samples into ~mcpBuffers
    → list_and_configure_midi: inspect & connect MIDI ports
    → manage_extensions: install sc3-plugins, Quarks, or register workspace extension paths
+
+=== SANDBOX, SAFE ALTERNATIVES & OPT-INS ===
+- Do NOT use blocked primitives in user code: File/PathName/Archive, loadRelative/executeFile, NetAddr, Quarks/LanguageConfig, or unixCmd/Pipe.
+- Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles instead of loadRelative/executeFile.
+- Audio samples: put files in the workspace, discover with list_audio_files, load into ~mcpBuffers[\\key] with load_audio_buffer.
+- Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark).
+- Need external OSC (NetAddr), direct Quarks code, or HID/SerialPort? Enable allowOSC / allowQuarks / allowHID in setup_engine (or SUPERCOLLIDER_MCP_ALLOW_OSC/QUARKS/HID=true), or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true for full unrestricted sclang.
+
+=== LEARNING SUPERCOLLIDER ===
+- Call learn_supercollider for structured lessons, synthesis/pattern recipes, runnable starter .scd snippets, and an index of official HelpSource Tutorials & Guides.
+- Teach users interactively by creating commented .scd files, playing them live, and showing parameters they can tweak with set_control or update_scd_file.
 
 === BUILT-IN SYNTHDEFS (always available) ===
 \\warmStrings | \\soloFlute | \\subBass | \\pluckSynth | \\kick | \\snare | \\hihat | \\mcpLimiter
@@ -327,7 +344,8 @@ class SuperColliderMCPServer {
         ...SCD_FILE_TOOLS,
         ...SKILL_FILE_TOOLS,
         ...OBSERVABILITY_TOOLS,
-        ...EXTENSION_TOOLS
+        ...EXTENSION_TOOLS,
+        ...LEARNING_TOOLS
       ]
     }));
 
@@ -378,6 +396,8 @@ class SuperColliderMCPServer {
             return this.jsonResponse(await listAndConfigureMidi(LIST_AND_CONFIGURE_MIDI_SCHEMA.parse(args)));
           case "manage_extensions":
             return this.jsonResponse(await manageExtensions(MANAGE_EXTENSIONS_SCHEMA.parse(args)));
+          case "learn_supercollider":
+            return this.jsonResponse(await learnSuperCollider(LEARN_SUPERCOLLIDER_SCHEMA.parse(args)));
           default:
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
@@ -444,6 +464,22 @@ class SuperColliderMCPServer {
             { name: "projectDir", description: "Target project directory or path (defaults to current workspace root)", required: false },
             { name: "overwrite", description: "Set to 'true' to overwrite an existing SKILL.md", required: false }
           ]
+        },
+        {
+          name: "learn_supercollider",
+          description: "Start an interactive, hands-on SuperCollider lesson with audible live examples and guided parameter experiments",
+          arguments: [
+            { name: "topic", description: "Topic ('overview', 'fundamentals', 'synthesis', 'patterns', 'effects_routing', 'sampling', 'spatial', 'live_coding', 'sound_recipes')", required: false },
+            { name: "level", description: "Experience level ('beginner', 'intermediate', 'advanced')", required: false }
+          ]
+        },
+        {
+          name: "sound_recipe",
+          description: "Break down how to design any target sound or musical texture in SuperCollider, build a commented .scd file, and guide live tweaking",
+          arguments: [
+            { name: "soundDescription", description: "Sound or musical idea you want to create (e.g., 'warm FM electric piano', 'dub techno chord', 'granular rain')", required: true },
+            { name: "style", description: "Optional musical context or genre", required: false }
+          ]
         }
       ]
     }));
@@ -462,6 +498,10 @@ class SuperColliderMCPServer {
           return this.getSetupAndStatusPrompt(args);
         case "add_skill":
           return this.getAddSkillPrompt(args);
+        case "learn_supercollider":
+          return this.getLearnSuperColliderPrompt(args);
+        case "sound_recipe":
+          return this.getSoundRecipePrompt(args);
         default:
           throw new McpError(ErrorCode.MethodNotFound, `Unknown prompt: ${name}`);
       }
@@ -716,6 +756,60 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
 2. Call \`add_skill_file\` with \`targetPath\` set to \`<projectRoot>/SKILL.md\` and \`overwrite: ${overwrite}\`.
 3. If \`SKILL.md\` already exists and \`overwrite\` is \`false\`, let the user know and ask whether they want to overwrite it.
 4. Once written, confirm the exact file path and briefly note that AI assistants in this project will now follow the verified SuperCollider \`.scd\` workflow (\`inspect_sc_class\` -> \`create_scd_file\` -> \`update_scd_file\` -> \`play_scd_file\` -> \`export_scd_to_wav\`).`
+          }
+        }
+      ]
+    };
+  }
+
+  private getLearnSuperColliderPrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
+    const topic = args?.["topic"] || "overview";
+    const level = args?.["level"] || "beginner";
+
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Teach me SuperCollider interactively using live audible examples!
+
+- Topic: ${topic}
+- Level: ${level}
+
+**Teaching Workflow:**
+1. Ensure the audio engine is running (\`setup_engine\` if not already booted).
+2. Call \`learn_supercollider\` with \`topic: "${topic}"\` to fetch the structured lesson, key concepts, official HelpSource guide paths, and runnable example.
+3. Explain the core mental model clearly in plain language (keep jargon approachable for a ${level} learner).
+4. Create and play the lesson's \`.scd\` file using \`create_scd_file(..., autoPlay: true)\` (and verify any extra UGens with \`inspect_sc_class\` / \`lookup_sc_docs\`).
+5. Give me 2-3 small, fun experiments to try next (e.g., tweaking a cutoff, ratio, scale, or tempo live via \`set_control\` or \`update_scd_file\`), and ask if I'm ready for the next experiment or next topic!`
+          }
+        }
+      ]
+    };
+  }
+
+  private getSoundRecipePrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
+    const soundDescription = args?.["soundDescription"] || "warm analog pad";
+    const style = args?.["style"] || "electronic";
+
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Help me learn how to synthesize and compose this sound in SuperCollider:
+
+- Target sound: ${soundDescription}
+- Musical context: ${style}
+
+**Workflow:**
+1. Call \`learn_supercollider\` with \`goal: ${JSON.stringify(soundDescription)}\` to check matching recipes, lessons, and official HelpSource guides.
+2. Call \`inspect_sc_class\` / \`lookup_sc_docs\` on every UGen and Pattern you plan to use so all argument names and defaults are verified.
+3. Explain *why* each building block is chosen (oscillator/exciter -> modulator/envelope -> filter/resonator -> spatial/FX -> pattern).
+4. Save a clean, well-commented \`.scd\` file via \`create_scd_file(..., autoPlay: true)\` so I can hear it right away.
+5. List 3-4 signature parameters I can tweak live with \`set_control\` or \`update_scd_file\` to sculpt the sound into my own.`
           }
         }
       ]
