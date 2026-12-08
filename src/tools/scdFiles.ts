@@ -2,7 +2,8 @@ import { z } from "zod";
 import { join, dirname, basename, relative } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { SCSession, getGlobalSession, escapeSclangString, toSclangPath } from "../engine/scSession.js";
-import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
 
 const CREATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Relative to workspace or absolute .scd path"),
@@ -112,6 +113,11 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   }
 
   const formattedCode = formatScdCode(args.code);
+  if (args.autoPlay) {
+    assertSafeSclangCode(formattedCode, "create_scd_file autoPlay");
+  }
+
+  assertNotSymlink(filePath);
   writeFileSync(filePath, formattedCode, "utf-8");
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
@@ -143,6 +149,8 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     throw new Error(`File not found: ${relPath}`);
   }
 
+  assertNotSymlink(filePath);
+
   let newCode: string;
   if (args.updatedCode !== undefined) {
     newCode = formatScdCode(args.updatedCode);
@@ -154,6 +162,11 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
   }
 
+  if (args.autoPlay) {
+    assertSafeSclangCode(newCode, "update_scd_file autoPlay");
+  }
+
+  assertNotSymlink(filePath);
   writeFileSync(filePath, newCode, "utf-8");
 
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
@@ -185,8 +198,11 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
     throw new Error(`File not found: ${relPath}`);
   }
 
-  const session = await ensureSession();
+  assertNotSymlink(filePath);
   const code = readFileSync(filePath, "utf-8");
+  assertSafeSclangCode(code, `play_scd_file (${relPath})`);
+
+  const session = await ensureSession();
 
   if (args.stopPrevious) {
     await session.stopAll();
@@ -230,9 +246,13 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     outputWavPath = resolveSafeWorkspacePath(outputWavPath, { ensureExtension: ".wav" }).fullPath;
   }
 
+  assertNotSymlink(filePath);
+  let scdCode = readFileSync(filePath, "utf-8");
+  assertSafeSclangCode(scdCode, `export_scd_to_wav (${relPath})`);
+
   const session = await ensureSession();
 
-  let scdCode = readFileSync(filePath, "utf-8");
+  assertNotSymlink(outputWavPath);
   if (/SynthDef\s*\(/.test(scdCode) && !/s\.sync/.test(scdCode)) {
     scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }

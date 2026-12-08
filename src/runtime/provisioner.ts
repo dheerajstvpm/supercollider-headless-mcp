@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
-import { existsSync, mkdirSync, rmSync, cpSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
@@ -20,10 +20,25 @@ export interface RuntimeInfo {
   scDir: string;
   version: string;
   isManaged: boolean;
+  sha256?: string;
+  checksumVerified?: boolean;
+  integrityWarning?: string;
+}
+
+export interface ProvisionOptions {
+  releaseTag?: string;
+  expectedSha256?: string;
+  requireChecksum?: boolean;
 }
 
 const RUNTIME_BASE = join(homedir(), ".supercollider-mcp", "runtime");
-const GITHUB_API = "https://api.github.com/repos/supercollider/supercollider/releases/latest";
+const GITHUB_RELEASES_BASE = "https://api.github.com/repos/supercollider/supercollider/releases";
+const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com"
+]);
+const MAX_REDIRECT_HOPS = 5;
 
 function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
   const p = getPlatform();
@@ -44,20 +59,47 @@ function getArchName(): string {
   return a === "x64" ? "x86_64" : a === "arm64" ? "aarch64" : a;
 }
 
-function validateGitHubAssetUrl(rawUrl: string): URL {
+export function validateGitHubAssetUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== "https:") {
     throw new Error(`Refusing non-HTTPS release asset URL: ${parsed.protocol}`);
   }
   const host = parsed.hostname.toLowerCase();
-  const isAllowed =
-    host === "github.com" ||
-    host.endsWith(".github.com") ||
-    host.endsWith(".githubusercontent.com");
-  if (!isAllowed) {
+  if (host === "github.com") {
+    if (!parsed.pathname.toLowerCase().startsWith("/supercollider/supercollider/")) {
+      throw new Error(`Refusing github.com URL outside supercollider/supercollider repository: ${parsed.pathname}`);
+    }
+    return parsed;
+  }
+  if (!ALLOWED_GITHUB_ASSET_HOSTS.has(host)) {
     throw new Error(`Refusing release asset URL from unexpected host: ${host}`);
   }
   return parsed;
+}
+
+async function fetchGitHubAssetWithValidatedRedirects(
+  url: string,
+  timeoutMs: number,
+  headers?: Record<string, string>
+): Promise<Response> {
+  let currentUrl = validateGitHubAssetUrl(url).toString();
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const response = await fetch(currentUrl, {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) {
+        throw new Error(`Redirect response (${response.status}) missing Location header`);
+      }
+      currentUrl = validateGitHubAssetUrl(new URL(location, currentUrl).toString()).toString();
+      continue;
+    }
+    return response;
+  }
+  throw new Error(`Too many redirects while fetching ${url}`);
 }
 
 function extractSafeArchiveName(assetUrl: string, plt: string): string {
@@ -94,8 +136,16 @@ function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir)
   }
 }
 
-async function fetchLatestRelease(): Promise<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }> {
-  const response = await fetch(GITHUB_API, {
+async function fetchRelease(releaseTag?: string): Promise<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }> {
+  const tag = releaseTag?.trim() || process.env["SUPERCOLLIDER_RELEASE_TAG"]?.trim();
+  let apiUrl = `${GITHUB_RELEASES_BASE}/latest`;
+  if (tag) {
+    if (!/^[A-Za-z0-9._-]+$/.test(tag)) {
+      throw new Error(`Invalid SuperCollider release tag '${tag}'.`);
+    }
+    apiUrl = `${GITHUB_RELEASES_BASE}/tags/${encodeURIComponent(tag)}`;
+  }
+  const response = await fetch(apiUrl, {
     headers: { "User-Agent": "supercollider-headless-mcp", "Accept": "application/vnd.github.v3+json" },
     redirect: "follow",
     signal: AbortSignal.timeout(30_000)
@@ -120,61 +170,98 @@ function findAssetUrl(assets: Array<{ name: string; browser_download_url: string
 }
 
 async function downloadFile(url: string, dest: string): Promise<Buffer> {
-  validateGitHubAssetUrl(url);
-  const response = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(300_000)
-  });
+  const response = await fetchGitHubAssetWithValidatedRedirects(url, 300_000);
   if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-  if (response.url) {
-    validateGitHubAssetUrl(response.url);
-  }
   const buffer = Buffer.from(await response.arrayBuffer());
   const fs = await import("node:fs/promises");
   await fs.writeFile(dest, buffer);
   return buffer;
 }
 
-async function verifyOptionalSha256(
-  assets: Array<{ name: string; browser_download_url: string }>,
-  archiveName: string,
-  archiveBuffer: Buffer
-): Promise<void> {
+export function parseSha256FromText(text: string, archiveName: string): string | null {
   const lowerArchive = archiveName.toLowerCase();
-  const checksumAsset = assets.find(a => {
-    const lower = a.name.toLowerCase();
-    return lower === `${lowerArchive}.sha256` || /^sha256sums(\.txt)?$/.test(lower);
-  });
-  if (!checksumAsset?.browser_download_url) return;
-
-  validateGitHubAssetUrl(checksumAsset.browser_download_url);
-  const res = await fetch(checksumAsset.browser_download_url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(15_000)
-  });
-  if (!res.ok) return;
-  if (res.url) {
-    validateGitHubAssetUrl(res.url);
-  }
-
-  const text = await res.text();
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-  let expectedHex: string | null = null;
   for (const line of lines) {
     const match = line.match(/^([a-fA-F0-9]{64})(?:\s+\*?(.+))?$/);
     if (!match) continue;
     const hex = match[1]!.toLowerCase();
     const fileRef = match[2]?.trim();
     if (!fileRef || posix.basename(fileRef).toLowerCase() === lowerArchive) {
-      expectedHex = hex;
-      break;
+      return hex;
     }
   }
-  if (!expectedHex) return;
+  return null;
+}
 
+export async function verifyArchiveIntegrity(
+  assets: Array<{ name: string; browser_download_url: string }>,
+  archiveName: string,
+  archiveBuffer: Buffer,
+  options: ProvisionOptions = {}
+): Promise<{ sha256: string; checksumVerified: boolean; integrityWarning?: string }> {
   const actualHex = createHash("sha256").update(archiveBuffer).digest("hex").toLowerCase();
+
+  const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim().toLowerCase();
+  if (configuredSha) {
+    if (!/^[a-f0-9]{64}$/.test(configuredSha)) {
+      throw new Error("Invalid expected SHA-256 checksum: must be 64 hexadecimal characters.");
+    }
+    if (actualHex !== configuredSha) {
+      throw new Error(`SHA-256 checksum mismatch for ${archiveName}: expected ${configuredSha}, got ${actualHex}`);
+    }
+    return { sha256: actualHex, checksumVerified: true };
+  }
+
+  const lowerArchive = archiveName.toLowerCase();
+  const checksumAsset = assets.find(a => {
+    const lower = a.name.toLowerCase();
+    return lower === `${lowerArchive}.sha256` || /^sha256sums(\.txt)?$/.test(lower);
+  });
+
+  const requireChecksumEnv = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"]?.trim().toLowerCase();
+  const requireChecksum = options.requireChecksum === true || requireChecksumEnv === "1" || requireChecksumEnv === "true";
+
+  if (!checksumAsset?.browser_download_url) {
+    if (requireChecksum) {
+      throw new Error(
+        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured.`
+      );
+    }
+    return {
+      sha256: actualHex,
+      checksumVerified: false,
+      integrityWarning: `Upstream release did not publish a SHA-256 checksum asset for ${archiveName}; downloaded over HTTPS without independent digest verification.`
+    };
+  }
+
+  const res = await fetchGitHubAssetWithValidatedRedirects(checksumAsset.browser_download_url, 15_000);
+  if (!res.ok) {
+    throw new Error(`Failed to download SHA-256 checksum asset ${checksumAsset.name}: HTTP ${res.status}`);
+  }
+
+  const text = await res.text();
+  const expectedHex = parseSha256FromText(text, archiveName);
+  if (!expectedHex) {
+    throw new Error(`Checksum asset ${checksumAsset.name} did not contain a valid SHA-256 entry for ${archiveName}`);
+  }
+
   if (actualHex !== expectedHex) {
     throw new Error(`SHA-256 checksum mismatch for ${archiveName}: expected ${expectedHex}, got ${actualHex}`);
+  }
+
+  return { sha256: actualHex, checksumVerified: true };
+}
+
+export function validateTarEntries(listingOutput: string): void {
+  const entries = listingOutput.split(/\r?\n/).map(e => e.trim()).filter(Boolean);
+  for (const entry of entries) {
+    if (entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) {
+      throw new Error(`Refusing tar archive entry with absolute path: ${entry}`);
+    }
+    const segments = entry.split(/[\\/]/).filter(Boolean);
+    if (segments.includes("..")) {
+      throw new Error(`Refusing tar archive entry with path traversal: ${entry}`);
+    }
   }
 }
 
@@ -196,25 +283,35 @@ async function extractArchive(archivePath: string, destDir: string, plt: string)
       break;
     }
     case "macos": {
-      const mountPoint = "/Volumes/SuperCollider";
-      execFileSync("hdiutil", ["attach", archivePath, "-mountpoint", mountPoint, "-nobrowse", "-quiet"], { stdio: "ignore" });
+      const mountPoint = mkdtempSync(join(tmpdir(), "supercollider-dmg-"));
       try {
-        const appPath = join(mountPoint, "SuperCollider.app");
-        if (existsSync(appPath)) {
-          cpSync(appPath, join(destDir, "SuperCollider.app"), { recursive: true, verbatimSymlinks: true });
-        } else {
-          const items = readdirSync(mountPoint);
-          for (const item of items) {
-            cpSync(join(mountPoint, item), join(destDir, item), { recursive: true, verbatimSymlinks: true });
+        execFileSync("hdiutil", ["attach", archivePath, "-mountpoint", mountPoint, "-nobrowse", "-quiet"], { stdio: "ignore" });
+        try {
+          const appPath = join(mountPoint, "SuperCollider.app");
+          if (existsSync(appPath)) {
+            cpSync(appPath, join(destDir, "SuperCollider.app"), { recursive: true, verbatimSymlinks: true });
+          } else {
+            const items = readdirSync(mountPoint);
+            for (const item of items) {
+              cpSync(join(mountPoint, item), join(destDir, item), { recursive: true, verbatimSymlinks: true });
+            }
+          }
+        } finally {
+          try {
+            execFileSync("hdiutil", ["detach", mountPoint, "-quiet"], { stdio: "ignore" });
+          } catch {
+            // ignore detach failure if already unmounted
           }
         }
       } finally {
-        execFileSync("hdiutil", ["detach", mountPoint, "-quiet"], { stdio: "ignore" });
+        rmSync(mountPoint, { recursive: true, force: true });
       }
       break;
     }
     case "linux": {
-      execFileSync("tar", ["-xf", archivePath, "-C", destDir], { stdio: "ignore" });
+      const listing = execFileSync("tar", ["-tf", archivePath], { encoding: "utf-8" });
+      validateTarEntries(listing);
+      execFileSync("tar", ["-xf", archivePath, "-C", destDir, "--no-same-owner"], { stdio: "ignore" });
       break;
     }
   }
@@ -394,7 +491,7 @@ function checkSystemInstallations(): RuntimeInfo | null {
   return null;
 }
 
-export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
+export async function provisionRuntime(force = false, options: ProvisionOptions = {}): Promise<RuntimeInfo> {
   const { platform: plt } = getPlatformInfo();
   const archName = getArchName();
   const runtimeDir = join(RUNTIME_BASE, `supercollider-${plt}-${archName}`);
@@ -424,25 +521,33 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
   if (existsSync(runtimeDir)) rmSync(runtimeDir, { recursive: true, force: true });
   mkdirSync(runtimeDir, { recursive: true });
 
-  const release = await fetchLatestRelease();
-  const assetUrl = findAssetUrl(release.assets, plt, archName);
-  if (!assetUrl) throw new Error(`No suitable release asset found for ${plt}/${archName}`);
+  let integrity: { sha256: string; checksumVerified: boolean; integrityWarning?: string };
+  let found: { sclang: string; scsynth: string; resolvedDir: string } | null = null;
 
-  const archiveName = extractSafeArchiveName(assetUrl, plt);
-  const archivePath = join(runtimeDir, archiveName);
+  try {
+    const release = await fetchRelease(options.releaseTag);
+    const assetUrl = findAssetUrl(release.assets, plt, archName);
+    if (!assetUrl) throw new Error(`No suitable release asset found for ${plt}/${archName}`);
 
-  const archiveBuffer = await downloadFile(assetUrl, archivePath);
-  await verifyOptionalSha256(release.assets, archiveName, archiveBuffer);
-  await extractArchive(archivePath, runtimeDir, plt);
-  rmSync(archivePath, { force: true });
-  assertNoEscapingSymlinks(runtimeDir);
+    const archiveName = extractSafeArchiveName(assetUrl, plt);
+    const archivePath = join(runtimeDir, archiveName);
 
-  const found = findSCLangAndSCSynth(runtimeDir);
-  if (!found) throw new Error("Failed to locate sclang/scsynth after extraction");
+    const archiveBuffer = await downloadFile(assetUrl, archivePath);
+    integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, options);
+    await extractArchive(archivePath, runtimeDir, plt);
+    rmSync(archivePath, { force: true });
+    assertNoEscapingSymlinks(runtimeDir);
 
-  pruneBloat(found.resolvedDir);
-  if (found.resolvedDir !== runtimeDir) {
-    pruneBloat(runtimeDir);
+    found = findSCLangAndSCSynth(runtimeDir);
+    if (!found) throw new Error("Failed to locate sclang/scsynth after extraction");
+
+    pruneBloat(found.resolvedDir);
+    if (found.resolvedDir !== runtimeDir) {
+      pruneBloat(runtimeDir);
+    }
+  } catch (err) {
+    rmSync(runtimeDir, { recursive: true, force: true });
+    throw err;
   }
 
   return {
@@ -450,7 +555,10 @@ export async function provisionRuntime(force = false): Promise<RuntimeInfo> {
     scsynthPath: found.scsynth,
     scDir: found.resolvedDir,
     version: getVersion(found.sclang),
-    isManaged: true
+    isManaged: true,
+    sha256: integrity.sha256,
+    checksumVerified: integrity.checksumVerified,
+    integrityWarning: integrity.integrityWarning
   };
 }
 

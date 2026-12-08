@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 
 const ADD_SKILL_FILE_SCHEMA = z.object({
   targetPath: z
@@ -84,8 +84,10 @@ export async function addSkillFile(args: z.infer<typeof ADD_SKILL_FILE_SCHEMA>) 
     };
   }
 
+  assertNotSymlink(destPath);
   const content = readBundledSkillMd();
   mkdirSync(dirname(destPath), { recursive: true });
+  assertNotSymlink(destPath);
   writeFileSync(destPath, content, "utf-8");
 
   return {

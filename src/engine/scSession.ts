@@ -5,7 +5,11 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo } from "../runtime/provisioner.js";
-import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
+
+const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
+const MAX_EVAL_OUTPUT_LINES = 5000;
 
 export interface SessionOptions {
   sclangPath: string;
@@ -15,6 +19,7 @@ export interface SessionOptions {
   blockSize?: number;
   device?: string;
   headless?: boolean;
+  startupTimeoutMs?: number;
 }
 
 export interface SynthInfo {
@@ -299,7 +304,8 @@ export class SCSession extends EventEmitter {
       sampleRate: options.sampleRate ?? 48000,
       blockSize: options.blockSize ?? 64,
       device: options.device,
-      headless: options.headless ?? true
+      headless: options.headless ?? true,
+      startupTimeoutMs: options.startupTimeoutMs ?? 30000
     };
   }
 
@@ -331,12 +337,27 @@ export class SCSession extends EventEmitter {
       });
 
       let startupSettled = false;
+      const startupTimeoutMs =
+        this.options.startupTimeoutMs !== undefined && Number.isFinite(this.options.startupTimeoutMs)
+          ? Math.max(50, Math.trunc(this.options.startupTimeoutMs))
+          : 30000;
       const timeout = setTimeout(() => {
         if (!startupSettled) {
           startupSettled = true;
+          const proc = this.sclang;
+          this.sclang = null;
+          this.booted = false;
+          this.activeMarker = null;
+          if (proc) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
           reject(new Error("sclang startup timeout"));
         }
-      }, 30000);
+      }, startupTimeoutMs);
 
       this.sclang.stdout?.on("data", (data: Buffer) => this.handleStdout(data));
       this.sclang.stderr?.on("data", (data: Buffer) => this.handleStderr(data));
@@ -374,6 +395,11 @@ export class SCSession extends EventEmitter {
   private handleStdout(data: Buffer): void {
     const text = data.toString("utf-8").replace(/\r\n/g, "\n");
     this.buffer += text;
+    if (this.buffer.length > MAX_STDOUT_BUFFER_CHARS) {
+      const overflow = this.buffer.length - MAX_STDOUT_BUFFER_CHARS;
+      this.buffer = this.buffer.slice(overflow);
+      this.emit("log", `[warning] sclang stdout buffer exceeded ${MAX_STDOUT_BUFFER_CHARS} chars; truncated ${overflow} chars.`);
+    }
 
     const lines = this.buffer.split("\n");
     this.buffer = lines.pop() ?? "";
@@ -443,7 +469,7 @@ export class SCSession extends EventEmitter {
 
       if (this.activeMarker) {
         const active = this.pendingEvaluations.get(this.activeMarker);
-        if (active && active.started) {
+        if (active && active.started && active.outputLines.length < MAX_EVAL_OUTPUT_LINES) {
           active.outputLines.push(line);
         }
       }
@@ -591,6 +617,7 @@ export class SCSession extends EventEmitter {
   }
 
   async exportWav(code: string, outputPath: string, duration: number = 30, sampleRate: number = 48000): Promise<string> {
+    assertSafeSclangCode(code, "export_wav");
     if (!Number.isFinite(duration) || duration <= 0 || duration > 3600) {
       throw new Error("Invalid export duration: must be a finite number between 0 and 3600 seconds.");
     }
@@ -599,6 +626,7 @@ export class SCSession extends EventEmitter {
     }
 
     const { fullPath: safeOutputPath } = resolveSafeWorkspacePath(outputPath, { ensureExtension: ".wav" });
+    assertNotSymlink(safeOutputPath);
     const outDir = dirname(safeOutputPath);
     if (!existsSync(outDir)) {
       mkdirSync(outDir, { recursive: true });

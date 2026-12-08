@@ -38,12 +38,16 @@ import {
   SKILL_FILE_TOOLS,
   SKILL_FILE_SCHEMAS
 } from "./tools/skillFile.js";
+import { assertSafeSclangCode } from "./utils/sclangSecurity.js";
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
   sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
   blockSize: z.number().int().min(1).max(8192).optional().default(64),
-  device: z.string().max(256).optional()
+  device: z.string().max(256).optional(),
+  releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional(),
+  expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  requireChecksum: z.boolean().optional().default(false)
 });
 
 const PLAY_CODE_SCHEMA = z.object({
@@ -174,7 +178,10 @@ class SuperColliderMCPServer {
               forceReprovision: { type: "boolean", description: "Force re-download and re-extract SuperCollider runtime", default: false },
               sampleRate: { type: "number", description: "Sample rate for scsynth", default: 48000 },
               blockSize: { type: "number", description: "Block size for scsynth", default: 64 },
-              device: { type: "string", description: "Audio output device name or index" }
+              device: { type: "string", description: "Audio output device name or index" },
+              releaseTag: { type: "string", description: "Optional pinned SuperCollider release tag (e.g., Version-3.13.0)" },
+              expectedSha256: { type: "string", description: "Optional expected 64-hex SHA-256 digest for downloaded runtime archive" },
+              requireChecksum: { type: "boolean", description: "Fail if no SHA-256 checksum can be verified during download", default: false }
             },
             required: []
           }
@@ -627,7 +634,11 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleSetupEngine(args: z.infer<typeof SETUP_ENGINE_SCHEMA>) {
-    this.runtime = await provisionRuntime(args.forceReprovision);
+    this.runtime = await provisionRuntime(args.forceReprovision, {
+      releaseTag: args.releaseTag,
+      expectedSha256: args.expectedSha256,
+      requireChecksum: args.requireChecksum
+    });
     this.session = await getOrCreateSession(this.runtime, {
       sampleRate: args.sampleRate,
       blockSize: args.blockSize,
@@ -646,7 +657,10 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
             scsynthPath: this.runtime.scsynthPath,
             scDir: this.runtime.scDir,
             version: this.runtime.version,
-            isManaged: this.runtime.isManaged
+            isManaged: this.runtime.isManaged,
+            sha256: this.runtime.sha256,
+            checksumVerified: this.runtime.checksumVerified,
+            integrityWarning: this.runtime.integrityWarning
           },
           server: status
         }, null, 2)
@@ -659,6 +673,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
     }
 
+    assertSafeSclangCode(args.code, "play_code");
     const result = await this.session.evaluate(args.code, args.timeout);
 
     return {

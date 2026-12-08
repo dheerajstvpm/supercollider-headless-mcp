@@ -1,5 +1,7 @@
-import { existsSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+
+const MAX_SYMLINK_DEPTH = 32;
 
 const BLOCKED_CANONICAL_SEGMENTS = new Set([
   ".supercollider-mcp",
@@ -31,20 +33,64 @@ export function getWorkspaceRoot(): string {
   }
 }
 
+function lstatIfExists(targetPath: string) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Reject symbolic links explicitly as defense-in-depth before filesystem reads/writes.
+ */
+export function assertNotSymlink(targetPath: string): void {
+  const st = lstatIfExists(targetPath);
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Access denied: refusing to operate on symbolic link '${targetPath}'.`);
+  }
+}
+
 /**
  * Resolve the canonical path for a candidate path even if its leaf/parent directories
- * do not exist yet, by calling realpathSync on the nearest existing ancestor.
+ * do not exist yet, using lstatSync so dangling symlinks cannot bypass containment.
  */
-function canonicalizeWithMissingTail(targetPath: string): string {
+function canonicalizeWithMissingTail(targetPath: string, depth: number = 0): string {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new Error(`Access denied: too many levels of symbolic links while resolving '${targetPath}'.`);
+  }
+
   const resolved = resolve(targetPath);
   let probe = resolved;
+  let probeStat = lstatIfExists(probe);
 
-  while (!existsSync(probe)) {
+  while (!probeStat) {
     const parent = dirname(probe);
     if (parent === probe) {
       return resolved;
     }
     probe = parent;
+    probeStat = lstatIfExists(probe);
+  }
+
+  if (probeStat.isSymbolicLink()) {
+    try {
+      const realTarget = realpathSync(probe);
+      const tail = relative(probe, resolved);
+      return tail ? join(realTarget, tail) : realTarget;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+      const linkTarget = readlinkSync(probe);
+      const nextTarget = resolve(dirname(probe), linkTarget);
+      const canonicalTarget = canonicalizeWithMissingTail(nextTarget, depth + 1);
+      const tail = relative(probe, resolved);
+      return tail ? join(canonicalTarget, tail) : canonicalTarget;
+    }
   }
 
   const realAncestor = realpathSync(probe);
