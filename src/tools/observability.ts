@@ -199,6 +199,8 @@ export async function analyzeAudio(args: z.infer<typeof ANALYZE_AUDIO_SCHEMA>) {
     dur.wait;
     try { synth.free; } {};
     OSCdef(oscKey).free;
+    s.sendMsg(\\d_free, defName);
+    SynthDescLib.global.removeAt(defName);
     s.sync;
 
     (

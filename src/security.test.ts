@@ -18,7 +18,8 @@ import {
 } from "../dist/utils/pathSecurity.js";
 import {
   assertSafeSclangCode,
-  stripSclangComments
+  stripSclangComments,
+  setSessionSecurityCapabilities
 } from "../dist/utils/sclangSecurity.js";
 import {
   validateGitHubAssetUrl,
@@ -26,8 +27,10 @@ import {
   verifyArchiveIntegrity,
   validateTarEntries
 } from "../dist/runtime/provisioner.js";
-import { createScdFile } from "../dist/tools/scdFiles.js";
-import { SCSession } from "../dist/engine/scSession.js";
+import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
+import { manageExtensions } from "../dist/tools/extensions.js";
+import { SCSession, buildSafeChildEnv } from "../dist/engine/scSession.js";
+import { spawn } from "node:child_process";
 
 describe("pathSecurity", () => {
   let tempRoot: string;
@@ -183,7 +186,7 @@ describe("sclangSecurity", () => {
     assert.doesNotThrow(() => assertSafeSclangCode(`"echo ok".unixCmd;`));
   });
 
-  it("blocks createScdFile with autoPlay=true when code is unsafe", async () => {
+  it("blocks createScdFile and updateScdFile even with autoPlay=false when code is unsafe", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-scd-"));
     const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
     process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempRoot;
@@ -199,10 +202,169 @@ describe("sclangSecurity", () => {
         /Security policy blocked/
       );
       assert.equal(existsSync(join(tempRoot, "bad.scd")), false);
+
+      await assert.rejects(
+        () =>
+          createScdFile({
+            filePath: "bad_noplay.scd",
+            code: `"whoami".unixCmd;`,
+            autoPlay: false,
+            overwrite: false
+          }),
+        /Security policy blocked/
+      );
+      assert.equal(existsSync(join(tempRoot, "bad_noplay.scd")), false);
+
+      await createScdFile({
+        filePath: "good.scd",
+        code: "SinOsc.ar(440);",
+        autoPlay: false,
+        overwrite: false
+      });
+      await assert.rejects(
+        () =>
+          updateScdFile({
+            filePath: "good.scd",
+            updatedCode: `("Pi" ++ "pe").asSymbol.asClass.new("id", "r");`,
+            autoPlay: false
+          }),
+        /Security policy blocked/
+      );
     } finally {
       if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
       else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks lexical desync via $ char literals, unterminated literals, dynamic class lookup, aliasing, and unblocked primitives", () => {
+    const bypassSnippets = [
+      `$"; " /* "; "whoami".unixCmd; " */ "; $";`,
+      `$"; " // "; "whoami".unixCmd;`,
+      `$'; ' /* '; "whoami".unixCmd; ' */ '; $';`,
+      `var s = "unterminated;`,
+      `var s = 'unterminated;`,
+      `/* unterminated comment`,
+      `("Pi" ++ "pe").asSymbol.asClass.new("whoami", "r");`,
+      `("Fi" ++ "le").asSymbol.asClass.new("/etc/passwd", "r");`,
+      `Class.allClasses;`,
+      `Server.program = "/bin/sh";`,
+      `var srv = Server; srv.program = "/bin/sh";`,
+      `SoundFile.openRead("/etc/passwd");`,
+      `Buffer.read(s, "/etc/passwd");`,
+      `b.write("/tmp/out.wav");`,
+      `"SECRET".getenv;`,
+      `var m = Main; m.open("/etc/passwd");`,
+      `var p = Platform; p.killAll;`,
+      `"/tmp/evil.scd".load;`,
+      `obj.writeArchive("/tmp/a");`
+    ];
+
+    for (const snippet of bypassSnippets) {
+      assert.throws(() => assertSafeSclangCode(snippet), /Security policy blocked/, `Expected block for: ${snippet}`);
+    }
+
+    const safeSnippets = [
+      `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`
+    ];
+
+    for (const snippet of safeSnippets) {
+      assert.doesNotThrow(() => assertSafeSclangCode(snippet), `Expected allow for: ${snippet}`);
+    }
+  });
+});
+
+describe("capability escalation and env isolation", () => {
+  afterEach(() => {
+    setSessionSecurityCapabilities({});
+    delete process.env["SUPERCOLLIDER_MCP_ALLOW_OSC"];
+    delete process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
+    delete process.env["SUPERCOLLIDER_MCP_ALLOW_HID"];
+    delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+  });
+
+  it("blocks manage_extensions Quarks/LanguageConfig actions unless quarks capability is authorized", async () => {
+    await assert.rejects(
+      () => manageExtensions({ action: "add_include_path", path: ".", requireChecksum: false, force: false, recompile: false }),
+      /Security policy blocked/
+    );
+    await assert.rejects(
+      () => manageExtensions({ action: "install_quark", quarkName: "Vowel", requireChecksum: false, force: false, recompile: false }),
+      /Security policy blocked/
+    );
+  });
+
+  it("blocks setup_engine tool-level capability escalation when host env flags are unset", async () => {
+    const child = spawn(process.execPath, ["dist/index.js"], {
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let buffer = "";
+    const pending = new Map<number, { resolve: (msg: any) => void; reject: (err: Error) => void }>();
+    let nextId = 1;
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf-8");
+      while (true) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const waiter = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else waiter.resolve(msg.result);
+        }
+      }
+    });
+
+    const rpc = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<any>((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Timed out waiting for MCP response to ${method}`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (v) => { clearTimeout(timer); resolve(v); },
+          reject: (e) => { clearTimeout(timer); reject(e); }
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "sec-test", version: "1.0.0" }
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+      for (const flag of ["allowOSC", "allowQuarks", "allowHID"]) {
+        const res = await rpc("tools/call", { name: "setup_engine", arguments: { [flag]: true } });
+        assert.equal(res.isError, true);
+        assert.match(res.content[0].text, /Security policy blocked setup_engine/);
+      }
+    } finally {
+      child.stdin.end();
+      child.kill();
+    }
+  });
+
+  it("strips non-allowlisted secrets from sclang child process environment", () => {
+    const prevSecret = process.env["TEST_MCP_SECRET_TOKEN"];
+    process.env["TEST_MCP_SECRET_TOKEN"] = "super-secret-value";
+    try {
+      const env = buildSafeChildEnv("/tmp/sc-synthdefs");
+      assert.equal(env["TEST_MCP_SECRET_TOKEN"], undefined);
+      assert.equal(env["SC_SYNTHDEF_DIR"], "/tmp/sc-synthdefs");
+    } finally {
+      if (prevSecret === undefined) delete process.env["TEST_MCP_SECRET_TOKEN"];
+      else process.env["TEST_MCP_SECRET_TOKEN"] = prevSecret;
     }
   });
 });
@@ -248,6 +410,18 @@ describe("provisioner security", () => {
 
     const origFetch = globalThis.fetch;
     try {
+      globalThis.fetch = async () => new Response(`${expectedHex}  sc3-plugins.zip\n`, { status: 200 });
+      const sc3Verified = await verifyArchiveIntegrity(
+        [{
+          name: "sc3-plugins.zip.sha256",
+          browser_download_url: "https://github.com/supercollider/sc3-plugins/releases/download/v1/sc3-plugins.zip.sha256"
+        }],
+        "sc3-plugins.zip",
+        payload,
+        { allowedRepoPrefix: "/supercollider/sc3-plugins/" }
+      );
+      assert.equal(sc3Verified.checksumVerified, true);
+
       globalThis.fetch = async () => new Response("Not Found", { status: 404 });
       await assert.rejects(
         () =>

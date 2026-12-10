@@ -18,6 +18,7 @@ import {
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
 import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { isCapabilityEnabled, isUnsafeSclangAllowed } from "../utils/sclangSecurity.js";
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
 const SC3_PLUGINS_REPO_PREFIX = "/supercollider/sc3-plugins/";
@@ -80,6 +81,23 @@ async function restartSessionIfNeeded(recompile: boolean) {
 }
 
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
+  if (
+    (args.action === "add_include_path" ||
+      args.action === "remove_include_path" ||
+      args.action === "install_quark" ||
+      args.action === "uninstall_quark") &&
+    !isUnsafeSclangAllowed() &&
+    !isCapabilityEnabled("quarks")
+  ) {
+    const req =
+      args.action === "add_include_path" || args.action === "remove_include_path"
+        ? "LanguageConfig include path modifications"
+        : "Quarks installation/removal";
+    throw new Error(
+      `Security policy blocked manage_extensions (${args.action}): ${req} require SUPERCOLLIDER_MCP_ALLOW_QUARKS=true (or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
+    );
+  }
+
   const session = await ensureGlobalSession();
 
   if (args.action === "list") {
@@ -253,7 +271,8 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
 
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, {
       expectedSha256: args.expectedSha256,
-      requireChecksum: args.requireChecksum
+      requireChecksum: args.requireChecksum,
+      allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
     });
 
     await extractArchive(archivePath, sc3Dir, plt);

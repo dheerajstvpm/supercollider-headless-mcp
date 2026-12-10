@@ -11,18 +11,20 @@ import {
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
 
+const MAX_SCD_CODE_CHARS = 512 * 1024;
+
 const CREATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Relative to workspace or absolute .scd path"),
-  code: z.string().describe("Valid sclang code to write to the file"),
+  code: z.string().max(MAX_SCD_CODE_CHARS, `SuperCollider code exceeds maximum length (${MAX_SCD_CODE_CHARS} chars)`).describe("Valid sclang code to write to the file"),
   autoPlay: z.boolean().optional().default(true).describe("Evaluate immediately in running sclang session"),
   overwrite: z.boolean().optional().default(false).describe("Overwrite existing file")
 });
 
 const UPDATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Path to existing .scd file"),
-  updatedCode: z.string().optional().describe("Full new file content (replaces entire file)"),
-  searchBlock: z.string().optional().describe("Code block to find for surgical patch"),
-  replaceBlock: z.string().optional().describe("Replacement code block"),
+  updatedCode: z.string().max(MAX_SCD_CODE_CHARS, `SuperCollider code exceeds maximum length (${MAX_SCD_CODE_CHARS} chars)`).optional().describe("Full new file content (replaces entire file)"),
+  searchBlock: z.string().max(MAX_SCD_CODE_CHARS).optional().describe("Code block to find for surgical patch"),
+  replaceBlock: z.string().max(MAX_SCD_CODE_CHARS).optional().describe("Replacement code block"),
   autoPlay: z.boolean().optional().default(true).describe("Re-evaluate in sclang after update")
 }).refine(
   data => data.updatedCode !== undefined || (data.searchBlock !== undefined && data.replaceBlock !== undefined),
@@ -181,9 +183,7 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   }
 
   const formattedCode = formatScdCode(args.code);
-  if (args.autoPlay) {
-    assertSafeSclangCode(formattedCode, "create_scd_file autoPlay");
-  }
+  assertSafeSclangCode(formattedCode, "create_scd_file");
 
   assertNotSymlink(filePath);
   writeFileSync(filePath, formattedCode, "utf-8");
@@ -231,9 +231,7 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
   }
 
-  if (args.autoPlay) {
-    assertSafeSclangCode(newCode, "update_scd_file autoPlay");
-  }
+  assertSafeSclangCode(newCode, "update_scd_file");
 
   assertNotSymlink(filePath);
   writeFileSync(filePath, newCode, "utf-8");

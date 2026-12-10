@@ -30,6 +30,7 @@ export interface ProvisionOptions {
   releaseTag?: string;
   expectedSha256?: string;
   requireChecksum?: boolean;
+  allowedRepoPrefix?: string;
 }
 
 const RUNTIME_BASE = join(homedir(), ".supercollider-mcp", "runtime");
@@ -240,7 +241,12 @@ export async function verifyArchiveIntegrity(
     };
   }
 
-  const res = await fetchGitHubAssetWithValidatedRedirects(checksumAsset.browser_download_url, 15_000);
+  const res = await fetchGitHubAssetWithValidatedRedirects(
+    checksumAsset.browser_download_url,
+    15_000,
+    undefined,
+    options.allowedRepoPrefix
+  );
   if (!res.ok) {
     throw new Error(`Failed to download SHA-256 checksum asset ${checksumAsset.name}: HTTP ${res.status}`);
   }
@@ -570,6 +576,9 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
 
     const archiveBuffer = await downloadFile(assetUrl, archivePath);
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, options);
+    if (integrity.integrityWarning) {
+      console.error(`[supercollider-headless-mcp] WARNING: ${integrity.integrityWarning}`);
+    }
     await extractArchive(archivePath, runtimeDir, plt);
     rmSync(archivePath, { force: true });
     assertNoEscapingSymlinks(runtimeDir);

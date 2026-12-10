@@ -23,6 +23,20 @@ export function setSessionSecurityCapabilities(flags: SecurityCapabilityFlags): 
   };
 }
 
+export function isHostCapabilityAuthorized(capability: SecurityCapability): boolean {
+  if (isUnsafeSclangAllowed()) {
+    return true;
+  }
+  switch (capability) {
+    case "osc":
+      return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_OSC");
+    case "quarks":
+      return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_QUARKS");
+    case "hid":
+      return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_HID");
+  }
+}
+
 export function getSessionSecurityCapabilities(): SecurityCapabilityFlags {
   return {
     allowOSC: sessionCapabilities.allowOSC === true || isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_OSC"),
@@ -52,8 +66,20 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     pattern: /\bPipe\b/
   },
   {
-    label: "Filesystem or archive class (File/PathName/FileReader/Archive)",
-    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive)\b/
+    label: "Filesystem, archive, or SoundFile class (File/PathName/Archive/SoundFile)",
+    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile)\b/
+  },
+  {
+    label: "Archive or path-standardization method",
+    pattern: /\b(writeArchive|readArchive|loadArchive|standardizePath)\b/
+  },
+  {
+    label: "Direct disk read/write method (.read/.write)",
+    pattern: /\.\s*(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/
+  },
+  {
+    label: "Environment variable access (getenv/setenv)",
+    pattern: /\b(getenv|setenv|unsetenv)\b/
   },
   {
     label: "Quarks or LanguageConfig class",
@@ -62,7 +88,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Unconstrained audio/SynthDef file write primitive",
-    pattern: /\b(writeDefFile|prepareForRecord|recordNRT)\b/
+    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|writeOnce)\b/
   },
   {
     label: "External network OSC primitive (NetAddr)",
@@ -75,20 +101,28 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     capability: "hid"
   },
   {
-    label: "IDE or interpreter control primitive",
-    pattern: /\b(Document|thisProcess|Interpreter)\b/
+    label: "IDE, process, or interpreter control primitive",
+    pattern: /\b(Document|thisProcess|Interpreter|Process)\b/
+  },
+  {
+    label: "Server or Score executable override (.program)",
+    pattern: /\b(Server|Score)\s*\.\s*program\b|\.\s*program\s*=|\.\s*program_\s*\(/
   },
   {
     label: "Main lifecycle/file control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b/
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|openTextFile)\b|\.\s*open\s*\(/
   },
   {
     label: "Platform directory or process control",
-    pattern: /\bPlatform\s*\.\s*(killAll|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b/
+    pattern: /\bPlatform\s*\.\s*(killAll|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b|\b(killAll|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b/
   },
   {
-    label: "Dynamic code evaluation (compile/interpret/executeFile/loadPaths)",
-    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b/
+    label: "Dynamic code evaluation (compile/interpret/executeFile/load)",
+    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b|\.\s*load\b/
+  },
+  {
+    label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod)",
+    pattern: /\b(asClass|findMethod|findRespondingMethodFor|allClasses|allSubclasses|subclasses|Class|Meta_Class)\b/
   },
   {
     label: "Dynamic method dispatch (perform/tryPerform)",
@@ -102,7 +136,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
 
 /**
  * Strip SuperCollider // line comments and nested /* ... *\/ block comments
- * while preserving "..." string literals and '...' symbol literals.
+ * while preserving "..." string literals, '...' symbol literals, and $x char literals.
+ * Fails closed on unterminated strings, symbols, or block comments.
  */
 export function stripSclangComments(code: string): string {
   let out = "";
@@ -113,8 +148,25 @@ export function stripSclangComments(code: string): string {
     const ch = code[i]!;
     const next = i + 1 < len ? code[i + 1] : "";
 
+    // Character literal ($x or $\x, e.g. $", $', $\", $\\)
+    if (ch === "$") {
+      out += ch;
+      i++;
+      if (i < len) {
+        const c = code[i]!;
+        out += c;
+        i++;
+        if (c === "\\" && i < len) {
+          out += code[i]!;
+          i++;
+        }
+      }
+      continue;
+    }
+
     // Double-quoted string literal
     if (ch === "\"") {
+      let closed = false;
       out += ch;
       i++;
       while (i < len) {
@@ -127,13 +179,20 @@ export function stripSclangComments(code: string): string {
           continue;
         }
         i++;
-        if (c === "\"") break;
+        if (c === "\"") {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        throw new Error("Security policy blocked sclang code: unterminated string literal.");
       }
       continue;
     }
 
     // Single-quoted symbol literal
     if (ch === "'") {
+      let closed = false;
       out += ch;
       i++;
       while (i < len) {
@@ -146,7 +205,13 @@ export function stripSclangComments(code: string): string {
           continue;
         }
         i++;
-        if (c === "'") break;
+        if (c === "'") {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        throw new Error("Security policy blocked sclang code: unterminated symbol literal.");
       }
       continue;
     }
@@ -155,7 +220,7 @@ export function stripSclangComments(code: string): string {
     if (ch === "/" && next === "/") {
       out += " ";
       i += 2;
-      while (i < len && code[i] !== "\n") {
+      while (i < len && code[i] !== "\n" && code[i] !== "\r") {
         i++;
       }
       continue;
@@ -179,6 +244,9 @@ export function stripSclangComments(code: string): string {
           i++;
         }
       }
+      if (depth > 0) {
+        throw new Error("Security policy blocked sclang code: unterminated block comment.");
+      }
       continue;
     }
 
@@ -193,7 +261,7 @@ export function isUnsafeSclangAllowed(): boolean {
   return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_UNSAFE");
 }
 
-function isCapabilityEnabled(capability: SecurityCapability, overrides?: SecurityCapabilityFlags): boolean {
+export function isCapabilityEnabled(capability: SecurityCapability, overrides?: SecurityCapabilityFlags): boolean {
   const effective = { ...getSessionSecurityCapabilities(), ...overrides };
   switch (capability) {
     case "osc":

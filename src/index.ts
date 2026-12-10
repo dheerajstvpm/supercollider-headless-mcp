@@ -60,6 +60,7 @@ import {
 } from "./tools/learning.js";
 import {
   assertSafeSclangCode,
+  isHostCapabilityAuthorized,
   setSessionSecurityCapabilities
 } from "./utils/sclangSecurity.js";
 
@@ -87,8 +88,10 @@ const SETUP_ENGINE_SCHEMA = z.object({
   requireChecksum: z.boolean().optional().default(false)
 });
 
+const MAX_SCLANG_CODE_CHARS = 512 * 1024;
+
 const PLAY_CODE_SCHEMA = z.object({
-  code: z.string(),
+  code: z.string().max(MAX_SCLANG_CODE_CHARS, `SuperCollider code exceeds maximum length (${MAX_SCLANG_CODE_CHARS} chars)`),
   timeout: z.number().int().min(1000).max(600000).optional().default(60000)
 });
 
@@ -103,7 +106,7 @@ const LIST_AND_SET_AUDIO_DEVICE_SCHEMA = z.object({
 });
 
 const EXPORT_WAV_SCHEMA = z.object({
-  code: z.string(),
+  code: z.string().max(MAX_SCLANG_CODE_CHARS, `SuperCollider code exceeds maximum length (${MAX_SCLANG_CODE_CHARS} chars)`),
   outputPath: z.string(),
   duration: z.number().finite().positive().max(3600).optional().default(30),
   sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
@@ -808,11 +811,21 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleSetupEngine(args: z.infer<typeof SETUP_ENGINE_SCHEMA>) {
-    setSessionSecurityCapabilities({
-      allowOSC: args.allowOSC,
-      allowQuarks: args.allowQuarks,
-      allowHID: args.allowHID
-    });
+    if (args.allowOSC && !isHostCapabilityAuthorized("osc")) {
+      throw new Error(
+        "Security policy blocked setup_engine: 'allowOSC' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_OSC=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
+      );
+    }
+    if (args.allowQuarks && !isHostCapabilityAuthorized("quarks")) {
+      throw new Error(
+        "Security policy blocked setup_engine: 'allowQuarks' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_QUARKS=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
+      );
+    }
+    if (args.allowHID && !isHostCapabilityAuthorized("hid")) {
+      throw new Error(
+        "Security policy blocked setup_engine: 'allowHID' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_HID=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
+      );
+    }
 
     const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
@@ -834,6 +847,12 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       useSupernova: args.useSupernova,
       enableLimiter: args.enableLimiter,
       limiterThreshold: args.limiterThreshold
+    });
+
+    setSessionSecurityCapabilities({
+      allowOSC: args.allowOSC,
+      allowQuarks: args.allowQuarks,
+      allowHID: args.allowHID
     });
 
     const status = await session.getStatus();
