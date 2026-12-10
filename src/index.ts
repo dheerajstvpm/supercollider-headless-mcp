@@ -85,7 +85,7 @@ const SETUP_ENGINE_SCHEMA = z.object({
   allowHID: z.boolean().optional().default(false),
   releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
-  requireChecksum: z.boolean().optional().default(false)
+  requireChecksum: z.boolean().optional()
 });
 
 const MAX_SCLANG_CODE_CHARS = 512 * 1024;
@@ -274,7 +274,7 @@ class SuperColliderMCPServer {
               allowHID: { type: "boolean", description: "Allow SerialPort/HID/HIDFunc in evaluated sclang code", default: false },
               releaseTag: { type: "string", description: "Optional pinned SuperCollider release tag (e.g., Version-3.13.0)" },
               expectedSha256: { type: "string", description: "Optional expected 64-hex SHA-256 digest for downloaded runtime archive" },
-              requireChecksum: { type: "boolean", description: "Fail if no SHA-256 checksum can be verified during download", default: false }
+              requireChecksum: { type: "boolean", description: "Fail if no SHA-256 checksum can be verified during download (defaults to true when releaseTag is set)", default: false }
             },
             required: []
           }
@@ -827,10 +827,11 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       );
     }
 
+    const requireChecksum = args.requireChecksum ?? Boolean(args.releaseTag);
     const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,
-      requireChecksum: args.requireChecksum
+      requireChecksum
     });
     const session = await getOrCreateSession(runtime, {
       sampleRate: args.sampleRate,

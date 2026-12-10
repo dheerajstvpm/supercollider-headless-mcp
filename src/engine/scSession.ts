@@ -1,8 +1,8 @@
 import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname, basename } from "node:path";
+import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
@@ -40,7 +40,10 @@ export function buildSafeChildEnv(synthDefDir: string): Record<string, string> {
       env[key] = val;
     }
   }
+  const mcpBaseDir = dirname(synthDefDir);
   env["SC_SYNTHDEF_DIR"] = synthDefDir;
+  env["XDG_CONFIG_HOME"] = join(mcpBaseDir, "config");
+  env["XDG_DATA_HOME"] = join(mcpBaseDir, "data");
   return env;
 }
 
@@ -165,6 +168,75 @@ export function toSclangPath(filePath: string): string {
   return escapeSclangString(filePath.replace(/\\/g, "/"));
 }
 
+/**
+ * Build a self-contained sclang evaluation block without exposing a global
+ * `~mcpEval` or `~mcpToJson` function in the user environment.
+ */
+export function buildEvalWrapper(code: string, marker: string): string {
+  const escapedCode = escapeSclangString(code);
+  const safeMarker = escapeSclangString(marker);
+  return `fork({
+  var toJson, fn, result = nil, error = nil;
+  toJson = { |val|
+    var esc = { |str|
+      var out = str.asString;
+      out = out.replace("\\\\", "\\\\\\\\");
+      out = out.replace("\\"", "\\\\\\"");
+      out = out.replace("\\r", "\\\\r");
+      out = out.replace("\\n", "\\\\n");
+      out = out.replace("\\t", "\\\\t");
+      out
+    };
+    case
+      { val.isNil } { "null" }
+      { val == true } { "true" }
+      { val == false } { "false" }
+      { val.isKindOf(SimpleNumber) } {
+        if (val.isNaN or: { val == inf } or: { val == -inf }) {
+          "\\"" ++ val.asString ++ "\\""
+        } {
+          val.asString
+        }
+      }
+      { val.isKindOf(String) or: { val.isKindOf(Symbol) } } {
+        "\\"" ++ esc.value(val) ++ "\\""
+      }
+      { val.isKindOf(Dictionary) } {
+        var pairs = Array.new;
+        val.keysValuesDo { |k, v|
+          pairs = pairs.add("\\"" ++ esc.value(k) ++ "\\":" ++ toJson.value(v));
+        };
+        "{" ++ pairs.join(",") ++ "}"
+      }
+      { val.isKindOf(SequenceableCollection) } {
+        "[" ++ val.asArray.collect({ |item| toJson.value(item) }).join(",") ++ "]"
+      }
+      { true } {
+        "\\"" ++ esc.value(val.asString) ++ "\\""
+      };
+  };
+  ~mcpEvalCount = ~mcpEvalCount + 1;
+  ("MCP_START_${safeMarker}").postln;
+  fn = "${escapedCode}".compile;
+  if (fn.isNil) {
+    error = "Syntax error in SuperCollider code";
+  } {
+    try {
+      if (s.serverRunning) { s.sync; };
+      result = fn.value;
+      if (s.serverRunning) { s.sync; };
+    } { |e|
+      error = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+    };
+  };
+  ("MCP_RESULT_${safeMarker}:" ++ toJson.value(result)).postln;
+  if (error.notNil) {
+    ("MCP_ERROR_${safeMarker}:" ++ error.asString.replace("\\n", " ")).postln;
+  };
+  ("MCP_END_${safeMarker}").postln;
+}, TempoClock.default);\n\x0c`;
+}
+
 function clampInt(val: number | undefined, fallback: number, min: number, max: number): number {
   if (val === undefined || !Number.isFinite(val)) return fallback;
   return Math.min(Math.max(Math.trunc(val), min), max);
@@ -226,70 +298,6 @@ ${inDeviceLine}
 ~mcpLimiterThreshold = ${limiterThreshold};
 ~mcpBuffers = IdentityDictionary.new;
 ~mcpMidiOut = IdentityDictionary.new;
-
-~mcpToJson = { |val|
-  var esc = { |str|
-    var out = str.asString;
-    out = out.replace("\\\\", "\\\\\\\\");
-    out = out.replace("\\"", "\\\\\\"");
-    out = out.replace("\\r", "\\\\r");
-    out = out.replace("\\n", "\\\\n");
-    out = out.replace("\\t", "\\\\t");
-    out
-  };
-  case
-    { val.isNil } { "null" }
-    { val == true } { "true" }
-    { val == false } { "false" }
-    { val.isKindOf(SimpleNumber) } {
-      if (val.isNaN or: { val == inf } or: { val == -inf }) {
-        "\\"" ++ val.asString ++ "\\""
-      } {
-        val.asString
-      }
-    }
-    { val.isKindOf(String) or: { val.isKindOf(Symbol) } } {
-      "\\"" ++ esc.value(val) ++ "\\""
-    }
-    { val.isKindOf(Dictionary) } {
-      var pairs = Array.new;
-      val.keysValuesDo { |k, v|
-        pairs = pairs.add("\\"" ++ esc.value(k) ++ "\\":" ++ ~mcpToJson.value(v));
-      };
-      "{" ++ pairs.join(",") ++ "}"
-    }
-    { val.isKindOf(SequenceableCollection) } {
-      "[" ++ val.asArray.collect({ |item| ~mcpToJson.value(item) }).join(",") ++ "]"
-    }
-    { true } {
-      "\\"" ++ esc.value(val.asString) ++ "\\""
-    };
-};
-
-~mcpEval = { |codeStr, marker|
-  fork({
-    var fn, result = nil, error = nil;
-    ~mcpEvalCount = ~mcpEvalCount + 1;
-    ("MCP_START_" ++ marker).postln;
-    fn = codeStr.compile;
-    if (fn.isNil) {
-      error = "Syntax error in SuperCollider code";
-    } {
-      try {
-        if (s.serverRunning) { s.sync; };
-        result = fn.value;
-        if (s.serverRunning) { s.sync; };
-      } { |e|
-        error = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
-      };
-    };
-    ("MCP_RESULT_" ++ marker ++ ":" ++ ~mcpToJson.value(result)).postln;
-    if (error.notNil) {
-      ("MCP_ERROR_" ++ marker ++ ":" ++ error.asString.replace("\\n", " ")).postln;
-    };
-    ("MCP_END_" ++ marker).postln;
-  }, TempoClock.default);
-};
 
 s.waitForBoot({
   "SC Server booted at sample rate: ".post; s.sampleRate.postln;
@@ -512,13 +520,34 @@ export class SCSession extends EventEmitter {
       );
     }
 
-    const synthDefDir = join(homedir(), ".supercollider-mcp", "synthdefs");
+    const mcpBaseDir = join(homedir(), ".supercollider-mcp");
+    const synthDefDir = join(mcpBaseDir, "synthdefs");
+    const managedConfPath = join(mcpBaseDir, "sclang_conf.yaml");
+
     if (!existsSync(synthDefDir)) {
       mkdirSync(synthDefDir, { recursive: true });
+    }
+    assertNotSymlink(managedConfPath);
+    if (!existsSync(managedConfPath)) {
+      try {
+        writeFileSync(
+          managedConfPath,
+          "includePaths: []\nexcludePaths: []\nexcludeDefaultPaths: false\n",
+          "utf-8"
+        );
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EPERM" && code !== "EACCES" && code !== "EROFS") {
+          throw err;
+        }
+      }
     }
 
     return new Promise((resolve, reject) => {
       const args = ["-i", "mcp"];
+      if (existsSync(managedConfPath)) {
+        args.push("-l", managedConfPath);
+      }
       if (existsSync(join(this.runtime.scDir, "SCClassLibrary"))) {
         args.push("-d", this.runtime.scDir);
       }
@@ -785,8 +814,7 @@ export class SCSession extends EventEmitter {
         timer
       });
 
-      const escapedCode = escapeSclangString(code);
-      const command = `~mcpEval.value("${escapedCode}", "${marker}");\n\x0c`;
+      const command = buildEvalWrapper(code, marker);
       this.sclang!.stdin!.write(command);
     });
   }
@@ -907,8 +935,16 @@ export class SCSession extends EventEmitter {
       mkdirSync(outDir, { recursive: true });
     }
 
+    const oscTempDir = join(homedir(), ".supercollider-mcp", "tmp");
+    if (!existsSync(oscTempDir)) {
+      mkdirSync(oscTempDir, { recursive: true });
+    }
+    assertNotSymlink(oscTempDir);
+    const oscFilePath = join(oscTempDir, `nrt_${randomUUID()}.osc`);
+    assertNotSymlink(oscFilePath);
+
     const sclangOutPath = toSclangPath(safeOutputPath);
-    const sclangOscPath = toSclangPath(join(outDir, `${basename(safeOutputPath).replace(/\.[^.]+$/, "")}_nrt.osc`));
+    const sclangOscPath = toSclangPath(oscFilePath);
     const escapedCode = escapeSclangString(opts.code);
     const memSize = clampInt(this.options.memSize, 65536, 8192, 2097152);
     const numWireBufs = clampInt(this.options.numWireBufs, 512, 64, 4096);
@@ -1104,7 +1140,12 @@ usedMode;
 `;
 
     const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
-    const result = await this.evaluate(renderScript, timeoutMs);
+    let result: EvaluationResult;
+    try {
+      result = await this.evaluate(renderScript, timeoutMs);
+    } finally {
+      rmSync(oscFilePath, { force: true });
+    }
     if (result.error) throw new Error(result.error);
 
     await new Promise(resolve => setTimeout(resolve, 300));

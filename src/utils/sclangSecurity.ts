@@ -75,7 +75,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Direct disk read/write method (.read/.write)",
-    pattern: /\.\s*(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/
+    pattern: /\b(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/
   },
   {
     label: "Environment variable access (getenv/setenv)",
@@ -96,21 +96,34 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     capability: "osc"
   },
   {
+    label: "Raw OSC messaging (sendMsg/sendBundle/addr)",
+    pattern: /\b(sendMsg|listSendMsg|sendBundle|listSendBundle|sendRaw|sendStatusMsg)\b|\.\s*addr\b|\baddr\s*\(/,
+    capability: "osc"
+  },
+  {
+    label: "Server OSC filesystem command (b_read/b_write/d_load)",
+    pattern: /\b(b_read|b_readChannel|b_allocRead|b_allocReadChannel|b_write|d_load|d_loadDir)\b/
+  },
+  {
     label: "Hardware I/O primitive (SerialPort/HID)",
     pattern: /\b(SerialPort|HID|HIDFunc)\b/,
     capability: "hid"
   },
   {
     label: "IDE, process, or interpreter control primitive",
-    pattern: /\b(Document|thisProcess|Interpreter|Process)\b/
+    pattern: /\b(Document|thisProcess|Interpreter|Process|topEnvironment)\b/
+  },
+  {
+    label: "Internal MCP session environment symbol",
+    pattern: /~mcp(?!Buffers\b|MidiOut\b)[A-Za-z0-9_]*/
   },
   {
     label: "Server or Score executable override (.program)",
-    pattern: /\b(Server|Score)\s*\.\s*program\b|\.\s*program\s*=|\.\s*program_\s*\(/
+    pattern: /\b(Server|Score)\s*\.\s*program\b|\.\s*program\s*=|\bprogram_\s*\(/
   },
   {
-    label: "Main lifecycle/file control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|openTextFile)\b|\.\s*open\s*\(/
+    label: "Main lifecycle/file/OS control",
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|openTextFile|openOS)\b|\bopen\s*\(/
   },
   {
     label: "Platform directory or process control",
@@ -118,7 +131,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Dynamic code evaluation (compile/interpret/executeFile/load)",
-    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b|\.\s*load\b/
+    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b|\.\s*load\b|\bload\s*\(/
   },
   {
     label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod)",

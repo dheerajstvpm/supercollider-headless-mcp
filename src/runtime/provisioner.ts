@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readlinkSync, renameSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
@@ -277,7 +277,32 @@ export function validateTarEntries(listingOutput: string): void {
   }
 }
 
-export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
+export function validateTarVerboseEntries(verboseOutput: string): void {
+  const lines = verboseOutput.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (line.startsWith("h")) {
+      throw new Error(`Refusing tar archive entry with hardlink: ${line}`);
+    }
+    if (line.startsWith("l")) {
+      const arrowIdx = line.lastIndexOf(" -> ");
+      if (arrowIdx === -1) {
+        throw new Error(`Refusing malformed tar symlink entry: ${line}`);
+      }
+      const left = line.slice(0, arrowIdx).trim();
+      const target = line.slice(arrowIdx + 4).trim();
+      const entryPath = left.split(/\s+/).pop() ?? "";
+      if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target)) {
+        throw new Error(`Refusing tar archive symlink with absolute target: ${entryPath} -> ${target}`);
+      }
+      const joined = posix.normalize(posix.join(posix.dirname(entryPath), target));
+      if (joined === ".." || joined.startsWith("../")) {
+        throw new Error(`Refusing tar archive symlink escaping archive root: ${entryPath} -> ${target}`);
+      }
+    }
+  }
+}
+
+async function extractArchiveDirect(archivePath: string, destDir: string, plt: string): Promise<void> {
   if (/\.zip$/i.test(archivePath)) {
     if (plt === "windows") {
       const escapedArchive = archivePath.replace(/'/g, "''");
@@ -332,9 +357,29 @@ export async function extractArchive(archivePath: string, destDir: string, plt: 
     case "linux": {
       const listing = execFileSync("tar", ["-tf", archivePath], { encoding: "utf-8" });
       validateTarEntries(listing);
+      const verboseListing = execFileSync("tar", ["-tvf", archivePath], { encoding: "utf-8" });
+      validateTarVerboseEntries(verboseListing);
       execFileSync("tar", ["-xf", archivePath, "-C", destDir, "--no-same-owner"], { stdio: "ignore" });
       break;
     }
+  }
+}
+
+export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
+  const stagingDir = mkdtempSync(join(dirname(destDir), ".sc-extract-"));
+  try {
+    await extractArchiveDirect(archivePath, stagingDir, plt);
+    assertNoEscapingSymlinks(stagingDir);
+    for (const entry of readdirSync(stagingDir)) {
+      const src = join(stagingDir, entry);
+      const dst = join(destDir, entry);
+      if (existsSync(dst)) {
+        rmSync(dst, { recursive: true, force: true });
+      }
+      renameSync(src, dst);
+    }
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
   }
 }
 

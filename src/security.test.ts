@@ -25,11 +25,12 @@ import {
   validateGitHubAssetUrl,
   parseSha256FromText,
   verifyArchiveIntegrity,
-  validateTarEntries
+  validateTarEntries,
+  validateTarVerboseEntries
 } from "../dist/runtime/provisioner.js";
 import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
 import { manageExtensions } from "../dist/tools/extensions.js";
-import { SCSession, buildSafeChildEnv } from "../dist/engine/scSession.js";
+import { SCSession, buildSafeChildEnv, buildEvalWrapper } from "../dist/engine/scSession.js";
 import { spawn } from "node:child_process";
 
 describe("pathSecurity", () => {
@@ -257,17 +258,45 @@ describe("sclangSecurity", () => {
       `var m = Main; m.open("/etc/passwd");`,
       `var p = Platform; p.killAll;`,
       `"/tmp/evil.scd".load;`,
-      `obj.writeArchive("/tmp/a");`
+      `obj.writeArchive("/tmp/a");`,
+      `~mcpEval.value("(\"id\"." ++ "unix" ++ "Cmd)", "1");`,
+      `~mcpToJson = { "pwn" };`,
+      `~mcpSetLimiter.value(false, 1.0);`,
+      `topEnvironment[\\mcpEval].value("1");`,
+      `program_(Server, "/bin/sh");`,
+      `load("/tmp/evil.scd");`,
+      `read(Buffer, s, "/etc/passwd");`,
+      `allocRead(Buffer, s, "/etc/passwd");`,
+      `write(buf, "/tmp/out.wav");`,
+      `open(Main, "/etc/passwd");`,
+      `"calc.exe".openOS;`,
+      `openOS("calc.exe");`,
+      `s.sendMsg(\\b_write, 0, "/tmp/pwn.wav", "wav", "int16", -1, 0, 0);`,
+      `s.sendMsg(\\b_allocRead, 0, "/etc/passwd");`,
+      `s.sendMsg(\\d_load, "/tmp/evil.scsyndef");`,
+      `s.addr.sendMsg("/test");`,
+      `sendMsg(s, "/test");`
     ];
 
     for (const snippet of bypassSnippets) {
       assert.throws(() => assertSafeSclangCode(snippet), /Security policy blocked/, `Expected block for: ${snippet}`);
     }
 
+    assert.throws(
+      () => assertSafeSclangCode(`s.sendMsg(\\b_write, 0, "/tmp/pwn.wav");`, "test", { allowOSC: true }),
+      /Security policy blocked/
+    );
+    assert.throws(
+      () => assertSafeSclangCode(`s.sendMsg(\\d_load, "/tmp/evil.scsyndef");`, "test", { allowOSC: true }),
+      /Security policy blocked/
+    );
+
     const safeSnippets = [
       `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
-      `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
+      `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
+      `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
     ];
 
     for (const snippet of safeSnippets) {
@@ -292,6 +321,14 @@ describe("capability escalation and env isolation", () => {
     );
     await assert.rejects(
       () => manageExtensions({ action: "install_quark", quarkName: "Vowel", requireChecksum: false, force: false, recompile: false }),
+      /Security policy blocked/
+    );
+    await assert.rejects(
+      () => manageExtensions({ action: "install_sc3_plugins", requireChecksum: true, force: false, recompile: false }),
+      /Security policy blocked/
+    );
+    await assert.rejects(
+      () => manageExtensions({ action: "uninstall_sc3_plugins", requireChecksum: true, force: false, recompile: false }),
       /Security policy blocked/
     );
   });
@@ -362,6 +399,8 @@ describe("capability escalation and env isolation", () => {
       const env = buildSafeChildEnv("/tmp/sc-synthdefs");
       assert.equal(env["TEST_MCP_SECRET_TOKEN"], undefined);
       assert.equal(env["SC_SYNTHDEF_DIR"], "/tmp/sc-synthdefs");
+      assert.equal(env["XDG_CONFIG_HOME"], join("/tmp", "config"));
+      assert.equal(env["XDG_DATA_HOME"], join("/tmp", "data"));
     } finally {
       if (prevSecret === undefined) delete process.env["TEST_MCP_SECRET_TOKEN"];
       else process.env["TEST_MCP_SECRET_TOKEN"] = prevSecret;
@@ -383,10 +422,26 @@ describe("provisioner security", () => {
     assert.throws(() => validateGitHubAssetUrl("https://evil.example.com/a.zip"), /unexpected host/);
   });
 
-  it("validates tar entries against path traversal", () => {
+  it("validates tar entries against path traversal and escaping symlinks/hardlinks", () => {
     assert.doesNotThrow(() => validateTarEntries("SuperCollider/\nSuperCollider/bin/sclang\n"));
     assert.throws(() => validateTarEntries("/etc/passwd\n"), /absolute path/);
     assert.throws(() => validateTarEntries("SuperCollider/../../etc/passwd\n"), /path traversal/);
+
+    assert.doesNotThrow(() =>
+      validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/lib/libfoo.so -> libfoo.so.1\n")
+    );
+    assert.throws(
+      () => validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/evil -> /etc/passwd\n"),
+      /absolute target/
+    );
+    assert.throws(
+      () => validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/evil -> ../../outside\n"),
+      /escaping archive root/
+    );
+    assert.throws(
+      () => validateTarVerboseEntries("hrwxr-xr-x 0/0 0 2024-01-01 00:00 SuperCollider/evil link to /etc/passwd\n"),
+      /hardlink/
+    );
   });
 
   it("fails closed when checksum asset download fails or mismatches", async () => {
@@ -455,7 +510,15 @@ describe("provisioner security", () => {
   });
 });
 
-describe("SCSession buffer cap", () => {
+describe("SCSession evaluation isolation & buffer cap", () => {
+  it("builds self-contained evaluation wrapper without exposing ~mcpEval or ~mcpToJson", () => {
+    const wrapped = buildEvalWrapper("SinOsc.ar(440);", "eval_1_test");
+    assert.doesNotMatch(wrapped, /~mcpEval\b/);
+    assert.doesNotMatch(wrapped, /~mcpToJson\b/);
+    assert.ok(wrapped.includes("MCP_START_eval_1_test"));
+    assert.ok(wrapped.includes("MCP_END_eval_1_test"));
+  });
+
   it("caps unbounded single-line stdout buffer", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-sess-"));
     try {

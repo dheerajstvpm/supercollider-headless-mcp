@@ -38,7 +38,7 @@ const MANAGE_EXTENSIONS_SCHEMA = z.object({
   quarkName: z.string().regex(/^[A-Za-z0-9._-]+$/).optional().describe("Quark name (for install_quark / uninstall_quark)"),
   releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional().describe("Optional release tag for install_sc3_plugins"),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional().describe("Optional SHA-256 digest for install_sc3_plugins archive"),
-  requireChecksum: z.boolean().optional().default(false).describe("Fail if no SHA-256 checksum can be verified during install_sc3_plugins"),
+  requireChecksum: z.boolean().optional().default(true).describe("Fail if no SHA-256 checksum can be verified during install_sc3_plugins"),
   force: z.boolean().optional().default(false).describe("Force re-download for install_sc3_plugins"),
   recompile: z.boolean().optional().default(true).describe("Restart sclang/scsynth after modifying extensions so new classes & UGens take effect")
 });
@@ -81,18 +81,13 @@ async function restartSessionIfNeeded(recompile: boolean) {
 }
 
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
-  if (
-    (args.action === "add_include_path" ||
-      args.action === "remove_include_path" ||
-      args.action === "install_quark" ||
-      args.action === "uninstall_quark") &&
-    !isUnsafeSclangAllowed() &&
-    !isCapabilityEnabled("quarks")
-  ) {
+  if (args.action !== "list" && !isUnsafeSclangAllowed() && !isCapabilityEnabled("quarks")) {
     const req =
       args.action === "add_include_path" || args.action === "remove_include_path"
         ? "LanguageConfig include path modifications"
-        : "Quarks installation/removal";
+        : args.action === "install_sc3_plugins" || args.action === "uninstall_sc3_plugins"
+          ? "installing or removing native sc3-plugins extensions"
+          : "Quarks installation/removal";
     throw new Error(
       `Security policy blocked manage_extensions (${args.action}): ${req} require SUPERCOLLIDER_MCP_ALLOW_QUARKS=true (or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
     );
@@ -323,7 +318,7 @@ export const EXTENSION_TOOLS = [
         quarkName: { type: "string", description: "Quark name (for install_quark / uninstall_quark)" },
         releaseTag: { type: "string", description: "Optional sc3-plugins release tag" },
         expectedSha256: { type: "string", description: "Optional expected SHA-256 hex digest for sc3-plugins archive" },
-        requireChecksum: { type: "boolean", description: "Require SHA-256 verification for sc3-plugins download", default: false },
+        requireChecksum: { type: "boolean", description: "Require SHA-256 verification for sc3-plugins download", default: true },
         force: { type: "boolean", description: "Force re-download sc3-plugins", default: false },
         recompile: { type: "boolean", description: "Restart sclang/scsynth to compile new extensions", default: true }
       },
