@@ -5,12 +5,13 @@
  * SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true or scoped capability flags.
  */
 
-export type SecurityCapability = "osc" | "quarks" | "hid";
+export type SecurityCapability = "osc" | "quarks" | "hid" | "score";
 
 export interface SecurityCapabilityFlags {
   allowOSC?: boolean;
   allowQuarks?: boolean;
   allowHID?: boolean;
+  allowScore?: boolean;
 }
 
 let sessionCapabilities: SecurityCapabilityFlags = {};
@@ -34,6 +35,8 @@ export function isHostCapabilityAuthorized(capability: SecurityCapability): bool
       return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_QUARKS");
     case "hid":
       return isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_HID");
+    case "score":
+      return false;
   }
 }
 
@@ -58,20 +61,20 @@ interface BlockedRule {
 
 const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   {
-    label: "OS process execution (unixCmd/systemCmd)",
-    pattern: /\b(unixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines)\b/
+    label: "OS process execution (unixCmd/systemCmd/runInTerminal)",
+    pattern: /\b(unixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines|runInTerminal)\b/
   },
   {
     label: "OS pipe execution (Pipe)",
     pattern: /\bPipe\b/
   },
   {
-    label: "Filesystem, archive, or SoundFile class (File/PathName/Archive/SoundFile)",
-    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile)\b/
+    label: "Filesystem, archive, History, or SoundFile class (File/PathName/Archive/History/SoundFile)",
+    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile|History|SCDoc)\b/
   },
   {
-    label: "Archive or path-standardization method",
-    pattern: /\b(writeArchive|readArchive|loadArchive|standardizePath)\b/
+    label: "Archive, History, file-parsing, or path-standardization method",
+    pattern: /\b(writeArchive|readArchive|loadArchive|standardizePath|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile)\b/
   },
   {
     label: "Direct disk read/write method (.read/.write)",
@@ -88,7 +91,12 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Unconstrained audio/SynthDef file write primitive",
-    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|writeOnce)\b/
+    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|writeOnce|Recorder)\b|\.\s*(record|store)\b|\b(record|store)\s*\(/
+  },
+  {
+    label: "Score live OSC bundle playback outside offline NRT export",
+    pattern: /\bScore\b/,
+    capability: "score"
   },
   {
     label: "External network OSC primitive (NetAddr)",
@@ -111,7 +119,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "IDE, process, or interpreter control primitive",
-    pattern: /\b(Document|thisProcess|Interpreter|Process|topEnvironment)\b/
+    pattern: /\b(Document|thisProcess|Interpreter|Process|topEnvironment|currentEnvironment)\b/
   },
   {
     label: "Internal MCP session environment symbol",
@@ -138,8 +146,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     pattern: /\b(asClass|findMethod|findRespondingMethodFor|allClasses|allSubclasses|subclasses|Class|Meta_Class)\b/
   },
   {
-    label: "Dynamic method dispatch (perform/tryPerform)",
-    pattern: /\b(perform|performList|performMsg|tryPerform|objectPerform|performWithEnvir|performKeyValuePairs)\b/
+    label: "Dynamic method dispatch (perform/tryPerform/superPerform)",
+    pattern: /\b(perform|performList|performMsg|tryPerform|objectPerform|performWithEnvir|performKeyValuePairs|superPerform|superPerformList)\b/
   },
   {
     label: "Function.newFrom",
@@ -283,6 +291,8 @@ export function isCapabilityEnabled(capability: SecurityCapability, overrides?: 
       return effective.allowQuarks === true;
     case "hid":
       return effective.allowHID === true;
+    case "score":
+      return overrides?.allowScore === true;
   }
 }
 
@@ -303,6 +313,11 @@ export function assertSafeSclangCode(
 
   for (const rule of BLOCKED_SCLANG_RULES) {
     if (rule.capability && isCapabilityEnabled(rule.capability, overrides)) {
+      if (rule.capability === "score" && /\bScore\b/.test(stripped) && /(\.\s*play\b|\bplay\s*\()/.test(stripped)) {
+        throw new Error(
+          `Security policy blocked ${contextLabel}: Score live playback (.play) is disallowed; return the Score object for NRT rendering instead.`
+        );
+      }
       continue;
     }
     const match = stripped.match(rule.pattern);

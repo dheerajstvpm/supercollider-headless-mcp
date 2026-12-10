@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
@@ -522,32 +522,33 @@ export class SCSession extends EventEmitter {
 
     const mcpBaseDir = join(homedir(), ".supercollider-mcp");
     const synthDefDir = join(mcpBaseDir, "synthdefs");
-    const managedConfPath = join(mcpBaseDir, "sclang_conf.yaml");
+    let managedConfPath = join(mcpBaseDir, "sclang_conf.yaml");
 
     if (!existsSync(synthDefDir)) {
       mkdirSync(synthDefDir, { recursive: true });
     }
     assertNotSymlink(managedConfPath);
     if (!existsSync(managedConfPath)) {
+      const defaultConf = "includePaths: []\nexcludePaths: []\nexcludeDefaultPaths: false\n";
       try {
-        writeFileSync(
-          managedConfPath,
-          "includePaths: []\nexcludePaths: []\nexcludeDefaultPaths: false\n",
-          "utf-8"
-        );
+        writeFileSync(managedConfPath, defaultConf, "utf-8");
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== "EPERM" && code !== "EACCES" && code !== "EROFS") {
           throw err;
         }
+        const fallbackConfDir = join(tmpdir(), "supercollider-mcp");
+        mkdirSync(fallbackConfDir, { recursive: true });
+        managedConfPath = join(fallbackConfDir, "sclang_conf.yaml");
+        assertNotSymlink(managedConfPath);
+        if (!existsSync(managedConfPath)) {
+          writeFileSync(managedConfPath, defaultConf, "utf-8");
+        }
       }
     }
 
     return new Promise((resolve, reject) => {
-      const args = ["-i", "mcp"];
-      if (existsSync(managedConfPath)) {
-        args.push("-l", managedConfPath);
-      }
+      const args = ["-i", "mcp", "-l", managedConfPath];
       if (existsSync(join(this.runtime.scDir, "SCClassLibrary"))) {
         args.push("-d", this.runtime.scDir);
       }

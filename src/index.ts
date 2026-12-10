@@ -83,7 +83,7 @@ const SETUP_ENGINE_SCHEMA = z.object({
   allowOSC: z.boolean().optional().default(false),
   allowQuarks: z.boolean().optional().default(false),
   allowHID: z.boolean().optional().default(false),
-  releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional(),
+  releaseTag: z.string().regex(/^(?!\.{1,2}$)[A-Za-z0-9._-]+$/).optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   requireChecksum: z.boolean().optional()
 });
@@ -269,7 +269,7 @@ class SuperColliderMCPServer {
               useSupernova: { type: "boolean", description: "Boot multicore Supernova instead of scsynth (enables ParGroup)", default: false },
               enableLimiter: { type: "boolean", description: "Enable multichannel lookahead limiter on output bus 0", default: true },
               limiterThreshold: { type: "number", description: "Limiter peak threshold (0.01..1.0)", default: 0.95 },
-              allowOSC: { type: "boolean", description: "Allow external OSC networking (NetAddr) in evaluated sclang code", default: false },
+              allowOSC: { type: "boolean", description: "Allow external OSC networking (NetAddr/sendMsg) in evaluated sclang code (note: allows sending arbitrary OSC to local scsynth)", default: false },
               allowQuarks: { type: "boolean", description: "Allow Quarks/LanguageConfig in evaluated sclang code", default: false },
               allowHID: { type: "boolean", description: "Allow SerialPort/HID/HIDFunc in evaluated sclang code", default: false },
               releaseTag: { type: "string", description: "Optional pinned SuperCollider release tag (e.g., Version-3.13.0)" },
@@ -957,7 +957,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleExportWav(args: z.infer<typeof EXPORT_WAV_SCHEMA>) {
-    assertSafeSclangCode(args.code, "export_wav");
+    assertSafeSclangCode(args.code, "export_wav", { allowScore: true });
     const session = await ensureGlobalSession();
 
     const rendered = await session.renderAudioFile({
@@ -969,7 +969,8 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       sampleFormat: args.bitDepth,
       channels: args.channels,
       renderMode: args.renderMode,
-      securityContext: "export_wav"
+      securityContext: "export_wav",
+      securityOverrides: { allowScore: true }
     });
 
     return this.jsonResponse({

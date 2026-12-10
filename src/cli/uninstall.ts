@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 export interface UninstallOptions {
   homeDir?: string;
@@ -40,6 +40,24 @@ function isSuperColliderMcpEntry(key: string, entry: unknown): boolean {
   return false;
 }
 
+function hasSymlinkInRelativePath(baseDir: string, relPath: string): boolean {
+  const parts = relPath.split(/[\\/]/).filter(Boolean);
+  let current = baseDir;
+  for (const part of parts) {
+    current = join(current, part);
+    if (!existsSync(current)) return false;
+    if (lstatSync(current).isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+function isContainedWithinDir(baseDir: string, targetPath: string): boolean {
+  const realBase = realpathSync(baseDir);
+  const realTarget = realpathSync(targetPath);
+  const rel = relative(realBase, realTarget);
+  return rel === "" || (!isAbsolute(rel) && rel.split(sep)[0] !== "..");
+}
+
 function removeFromLocalMcpConfig(
   cwd: string,
   target: LocalMcpConfigTarget,
@@ -49,8 +67,8 @@ function removeFromLocalMcpConfig(
   if (!existsSync(fullPath)) return;
 
   try {
-    if (lstatSync(fullPath).isSymbolicLink()) {
-      report.warnings.push(`Skipped symbolic link config: ${target.relPath}`);
+    if (hasSymlinkInRelativePath(cwd, target.relPath) || !isContainedWithinDir(cwd, fullPath)) {
+      report.warnings.push(`Skipped symbolic link config: ${target.relPath.replace(/\\/g, "/")}`);
       return;
     }
 

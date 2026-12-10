@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readlinkSync, renameSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
@@ -143,23 +143,44 @@ export function assertNoEscapingSymlinks(rootDir: string, currentDir: string = r
   }
 }
 
+const TAG_OR_NAME_REGEX = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
+
+export async function fetchGitHubApiJson<T>(apiUrl: string, timeoutMs: number = 30_000): Promise<T> {
+  let currentUrl = apiUrl;
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "api.github.com") {
+      throw new Error(`Refusing unexpected GitHub API URL: ${currentUrl}`);
+    }
+    const response = await fetch(currentUrl, {
+      headers: { "User-Agent": "supercollider-headless-mcp", "Accept": "application/vnd.github.v3+json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) {
+        throw new Error(`GitHub API redirect (${response.status}) missing Location header`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    if (!response.ok) throw new Error(`GitHub API error: ${response.status}`);
+    return await response.json() as T;
+  }
+  throw new Error(`Too many redirects while fetching ${apiUrl}`);
+}
+
 async function fetchRelease(releaseTag?: string): Promise<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }> {
   const tag = releaseTag?.trim() || process.env["SUPERCOLLIDER_RELEASE_TAG"]?.trim();
   let apiUrl = `${GITHUB_RELEASES_BASE}/latest`;
   if (tag) {
-    if (!/^[A-Za-z0-9._-]+$/.test(tag)) {
+    if (!TAG_OR_NAME_REGEX.test(tag)) {
       throw new Error(`Invalid SuperCollider release tag '${tag}'.`);
     }
     apiUrl = `${GITHUB_RELEASES_BASE}/tags/${encodeURIComponent(tag)}`;
   }
-  const response = await fetch(apiUrl, {
-    headers: { "User-Agent": "supercollider-headless-mcp", "Accept": "application/vnd.github.v3+json" },
-    redirect: "follow",
-    signal: AbortSignal.timeout(30_000)
-  });
-  if (!response.ok) throw new Error(`GitHub API error: ${response.status}`);
-  const data = await response.json() as { tag_name: string; assets: Array<{ name: string; browser_download_url: string }> };
-  return data;
+  return await fetchGitHubApiJson<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }>(apiUrl);
 }
 
 function findAssetUrl(assets: Array<{ name: string; browser_download_url: string }>, plt: string, archName: string): string | null {
@@ -176,13 +197,10 @@ function findAssetUrl(assets: Array<{ name: string; browser_download_url: string
   return asset.browser_download_url;
 }
 
-async function downloadFile(url: string, dest: string): Promise<Buffer> {
+async function downloadToBuffer(url: string): Promise<Buffer> {
   const response = await fetchGitHubAssetWithValidatedRedirects(url, 300_000);
   if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-  const buffer = Buffer.from(await response.arrayBuffer());
-  const fs = await import("node:fs/promises");
-  await fs.writeFile(dest, buffer);
-  return buffer;
+  return Buffer.from(await response.arrayBuffer());
 }
 
 export function parseSha256FromText(text: string, archiveName: string): string | null {
@@ -365,7 +383,84 @@ async function extractArchiveDirect(archivePath: string, destDir: string, plt: s
   }
 }
 
+export function validateZipEntries(zipBuffer: Buffer): void {
+  if (zipBuffer.length < 22) {
+    throw new Error("Refusing invalid or truncated zip archive.");
+  }
+
+  const minOffset = Math.max(0, zipBuffer.length - (65535 + 22));
+  let eocdOffset = -1;
+  for (let i = zipBuffer.length - 22; i >= minOffset; i--) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = zipBuffer.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === zipBuffer.length) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+
+  if (eocdOffset === -1) {
+    throw new Error("Refusing zip archive without a valid End of Central Directory header.");
+  }
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error("Refusing unsupported Zip64 archive during pre-extraction validation.");
+  }
+
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new Error("Refusing malformed zip archive with out-of-bounds Central Directory.");
+  }
+
+  let pos = cdOffset;
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (pos + 46 > cdOffset + cdSize) {
+      throw new Error("Refusing truncated zip Central Directory entry.");
+    }
+    const sig = zipBuffer.readUInt32LE(pos);
+    if (sig !== 0x02014b50) {
+      throw new Error("Refusing malformed zip Central Directory signature.");
+    }
+
+    const versionMadeBy = zipBuffer.readUInt16LE(pos + 4);
+    const hostOs = versionMadeBy >> 8;
+    const fileNameLen = zipBuffer.readUInt16LE(pos + 28);
+    const extraLen = zipBuffer.readUInt16LE(pos + 30);
+    const commentLen = zipBuffer.readUInt16LE(pos + 32);
+    const externalAttrs = zipBuffer.readUInt32LE(pos + 38);
+
+    const nameStart = pos + 46;
+    const nextPos = nameStart + fileNameLen + extraLen + commentLen;
+    if (nextPos > cdOffset + cdSize) {
+      throw new Error("Refusing zip Central Directory entry extending past directory bounds.");
+    }
+
+    const entryName = zipBuffer.subarray(nameStart, nameStart + fileNameLen).toString("utf-8");
+    if (entryName.includes("\0")) {
+      throw new Error("Refusing zip archive entry containing null byte.");
+    }
+    if (entryName.startsWith("/") || entryName.startsWith("\\") || /^[A-Za-z]:/.test(entryName)) {
+      throw new Error(`Refusing zip archive entry with absolute path: ${entryName}`);
+    }
+    if (entryName.split(/[\\/]/).includes("..")) {
+      throw new Error(`Refusing zip archive entry with path traversal: ${entryName}`);
+    }
+    if ((hostOs === 3 || hostOs === 19) && (((externalAttrs >>> 16) & 0o170000) === 0o120000)) {
+      throw new Error(`Refusing zip archive symlink entry: ${entryName}`);
+    }
+
+    pos = nextPos;
+  }
+}
+
 export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
+  if (/\.zip$/i.test(archivePath)) {
+    validateZipEntries(readFileSync(archivePath));
+  }
   const stagingDir = mkdtempSync(join(dirname(destDir), ".sc-extract-"));
   try {
     await extractArchiveDirect(archivePath, stagingDir, plt);
@@ -619,11 +714,13 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
     const archiveName = extractSafeArchiveName(assetUrl, plt);
     const archivePath = join(runtimeDir, archiveName);
 
-    const archiveBuffer = await downloadFile(assetUrl, archivePath);
+    const archiveBuffer = await downloadToBuffer(assetUrl);
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, options);
     if (integrity.integrityWarning) {
       console.error(`[supercollider-headless-mcp] WARNING: ${integrity.integrityWarning}`);
     }
+    const fsPromises = await import("node:fs/promises");
+    await fsPromises.writeFile(archivePath, archiveBuffer);
     await extractArchive(archivePath, runtimeDir, plt);
     rmSync(archivePath, { force: true });
     assertNoEscapingSymlinks(runtimeDir);

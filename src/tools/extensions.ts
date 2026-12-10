@@ -11,6 +11,7 @@ import {
 import {
   assertNoEscapingSymlinks,
   extractArchive,
+  fetchGitHubApiJson,
   fetchGitHubAssetWithValidatedRedirects,
   getArchName,
   getPlatformInfo,
@@ -35,8 +36,8 @@ const MANAGE_EXTENSIONS_SCHEMA = z.object({
     "uninstall_quark"
   ]).describe("Extension management action"),
   path: z.string().optional().describe("Workspace-relative or workspace-contained extension directory path (for add_include_path / remove_include_path)"),
-  quarkName: z.string().regex(/^[A-Za-z0-9._-]+$/).optional().describe("Quark name (for install_quark / uninstall_quark)"),
-  releaseTag: z.string().regex(/^[A-Za-z0-9._-]+$/).optional().describe("Optional release tag for install_sc3_plugins"),
+  quarkName: z.string().regex(/^(?!\.{1,2}$)[A-Za-z0-9._-]+$/).optional().describe("Quark name (for install_quark / uninstall_quark)"),
+  releaseTag: z.string().regex(/^(?!\.{1,2}$)[A-Za-z0-9._-]+$/).optional().describe("Optional release tag for install_sc3_plugins"),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional().describe("Optional SHA-256 digest for install_sc3_plugins archive"),
   requireChecksum: z.boolean().optional().default(true).describe("Fail if no SHA-256 checksum can be verified during install_sc3_plugins"),
   force: z.boolean().optional().default(false).describe("Force re-download for install_sc3_plugins"),
@@ -231,18 +232,10 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
     const apiUrl = args.releaseTag
       ? `${SC3_PLUGINS_RELEASES_API}/tags/${encodeURIComponent(args.releaseTag)}`
       : `${SC3_PLUGINS_RELEASES_API}/latest`;
-    const relRes = await fetch(apiUrl, {
-      headers: { "User-Agent": "supercollider-headless-mcp", "Accept": "application/vnd.github.v3+json" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(30_000)
-    });
-    if (!relRes.ok) {
-      throw new Error(`GitHub API error fetching sc3-plugins release: ${relRes.status}`);
-    }
-    const release = await relRes.json() as {
+    const release = await fetchGitHubApiJson<{
       tag_name: string;
       assets: Array<{ name: string; browser_download_url: string }>;
-    };
+    }>(apiUrl);
     releaseTag = release.tag_name;
 
     const assetUrl = findSc3PluginsAsset(release.assets, plt, archName);
@@ -261,14 +254,15 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
       throw new Error(`Failed to download sc3-plugins: HTTP ${dlRes.status}`);
     }
     const archiveBuffer = Buffer.from(await dlRes.arrayBuffer());
-    const archivePath = join(sc3Dir, archiveName);
-    await writeFile(archivePath, archiveBuffer);
 
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, {
       expectedSha256: args.expectedSha256,
       requireChecksum: args.requireChecksum,
       allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
     });
+
+    const archivePath = join(sc3Dir, archiveName);
+    await writeFile(archivePath, archiveBuffer);
 
     await extractArchive(archivePath, sc3Dir, plt);
     rmSync(archivePath, { force: true });

@@ -183,7 +183,7 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   }
 
   const formattedCode = formatScdCode(args.code);
-  assertSafeSclangCode(formattedCode, "create_scd_file");
+  assertSafeSclangCode(formattedCode, "create_scd_file", { allowScore: !args.autoPlay });
 
   assertNotSymlink(filePath);
   writeFileSync(filePath, formattedCode, "utf-8");
@@ -231,7 +231,7 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
   }
 
-  assertSafeSclangCode(newCode, "update_scd_file");
+  assertSafeSclangCode(newCode, "update_scd_file", { allowScore: !args.autoPlay });
 
   assertNotSymlink(filePath);
   writeFileSync(filePath, newCode, "utf-8");
@@ -328,7 +328,7 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
 
   assertNotSymlink(filePath);
   let scdCode = readFileSync(filePath, "utf-8");
-  assertSafeSclangCode(scdCode, `export_scd_to_wav (${relPath})`);
+  assertSafeSclangCode(scdCode, `export_scd_to_wav (${relPath})`, { allowScore: true });
   scdCode = resolveScdWithIncludes(
     filePath,
     scdCode,
@@ -350,7 +350,8 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     sampleFormat: sampleFormatToSc(args.bitDepth || "int24"),
     channels: args.channels,
     renderMode: (args.renderMode ?? "auto") as RenderMode,
-    securityContext: `export_scd_to_wav (${relPath})`
+    securityContext: `export_scd_to_wav (${relPath})`,
+    securityOverrides: { allowScore: true }
   });
 
   const relOutputPath = relative(workspaceRoot, rendered.outputPath);

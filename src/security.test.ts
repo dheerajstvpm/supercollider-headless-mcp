@@ -2,8 +2,10 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   existsSync,
@@ -26,11 +28,13 @@ import {
   parseSha256FromText,
   verifyArchiveIntegrity,
   validateTarEntries,
-  validateTarVerboseEntries
+  validateTarVerboseEntries,
+  validateZipEntries
 } from "../dist/runtime/provisioner.js";
 import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
 import { manageExtensions } from "../dist/tools/extensions.js";
 import { SCSession, buildSafeChildEnv, buildEvalWrapper } from "../dist/engine/scSession.js";
+import { uninstallManagedData } from "../dist/cli/uninstall.js";
 import { spawn } from "node:child_process";
 
 describe("pathSecurity", () => {
@@ -275,12 +279,34 @@ describe("sclangSecurity", () => {
       `s.sendMsg(\\b_allocRead, 0, "/etc/passwd");`,
       `s.sendMsg(\\d_load, "/tmp/evil.scsyndef");`,
       `s.addr.sendMsg("/test");`,
-      `sendMsg(s, "/test");`
+      `sendMsg(s, "/test");`,
+      `s.record("/tmp/outside.wav", duration: 0.1);`,
+      `Recorder(s).record("/tmp/outside.wav");`,
+      `record(s, "/tmp/outside.wav");`,
+      `SynthDef(\\evil, { Out.ar(0, SinOsc.ar) }).store(\\global, "/tmp/outside");`,
+      `History.saveCS("/tmp/evil.scd");`,
+      `History.loadCS("/etc/passwd");`,
+      `"/etc/passwd".parseYAMLFile;`,
+      `"/tmp/secrets.json".parseJSONFile;`,
+      `SCDoc.parseFileFull("/etc/passwd");`,
+      `"whoami".runInTerminal;`,
+      `"whoami".superPerform(\\unixCmd);`,
+      `"whoami".superPerformList(\\unixCmd, []);`,
+      `currentEnvironment[\\mcpSetLimiter].value(false, 1.0);`,
+      `Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`
     ];
 
     for (const snippet of bypassSnippets) {
       assert.throws(() => assertSafeSclangCode(snippet), /Security policy blocked/, `Expected block for: ${snippet}`);
     }
+
+    assert.doesNotThrow(
+      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]);`, "export_wav", { allowScore: true })
+    );
+    assert.throws(
+      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`, "export_wav", { allowScore: true }),
+      /Security policy blocked/
+    );
 
     assert.throws(
       () => assertSafeSclangCode(`s.sendMsg(\\b_write, 0, "/tmp/pwn.wav");`, "test", { allowOSC: true }),
@@ -293,7 +319,7 @@ describe("sclangSecurity", () => {
 
     const safeSnippets = [
       `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
       `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
       `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
       `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
@@ -444,6 +470,74 @@ describe("provisioner security", () => {
     );
   });
 
+  it("validates zip entries against path traversal, absolute paths, and symlinks", () => {
+    const buildZipBuffer = (entries: Array<{ name: string; hostOs?: number; externalAttrs?: number }>) => {
+      const cdChunks: Buffer[] = [];
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, "utf-8");
+        const hdr = Buffer.alloc(46 + nameBuf.length, 0);
+        hdr.writeUInt32LE(0x02014b50, 0);
+        hdr.writeUInt16LE(((entry.hostOs ?? 0) << 8) | 20, 4);
+        hdr.writeUInt16LE(20, 6);
+        hdr.writeUInt16LE(nameBuf.length, 28);
+        hdr.writeUInt32LE(entry.externalAttrs ?? 0, 38);
+        nameBuf.copy(hdr, 46);
+        cdChunks.push(hdr);
+      }
+      const cd = Buffer.concat(cdChunks);
+      const eocd = Buffer.alloc(22, 0);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(cd.length, 12);
+      eocd.writeUInt32LE(0, 16);
+      return Buffer.concat([cd, eocd]);
+    };
+
+    assert.doesNotThrow(() => validateZipEntries(buildZipBuffer([{ name: "SuperCollider/sclang.exe" }])));
+    assert.throws(() => validateZipEntries(buildZipBuffer([{ name: "../outside/evil.txt" }])), /path traversal/);
+    assert.throws(() => validateZipEntries(buildZipBuffer([{ name: "/etc/passwd" }])), /absolute path/);
+    assert.throws(() => validateZipEntries(buildZipBuffer([{ name: "C:\\Windows\\evil.dll" }])), /absolute path/);
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/evil_link", hostOs: 3, externalAttrs: (0o120777 << 16) >>> 0 }])
+        ),
+      /symlink/
+    );
+  });
+
+  it("skips symlinked parent config directories during uninstall --remove-local-config", (t) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-uninst-sym-"));
+    const fakeHome = join(tempRoot, "home");
+    const fakeProject = join(tempRoot, "project");
+    const outsideDir = join(tempRoot, "outside");
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakeProject, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideConfig = join(outsideDir, "mcp.json");
+    writeFileSync(outsideConfig, JSON.stringify({ servers: { supercollider: { command: "npx" } } }));
+
+    try {
+      try {
+        symlinkSync(outsideDir, join(fakeProject, ".vscode"), process.platform === "win32" ? "junction" : "dir");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          t.skip("Symlink/junction creation not permitted in this sandbox environment");
+          return;
+        }
+        throw err;
+      }
+
+      const report = uninstallManagedData({ homeDir: fakeHome, cwd: fakeProject, removeLocalConfig: true });
+      assert.deepEqual(report.updatedConfigs, []);
+      assert.ok(report.warnings.some(w => w.includes("Skipped symbolic link config")));
+      assert.ok(JSON.parse(readFileSync(outsideConfig, "utf-8")).servers.supercollider);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed when checksum asset download fails or mismatches", async () => {
     const payload = Buffer.from("fake-archive-bytes");
     const expectedHex = createHash("sha256").update(payload).digest("hex");
@@ -541,17 +635,24 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       const internalBuf = (session as unknown as { buffer: string }).buffer;
       assert.ok(internalBuf.length <= 1024 * 1024);
     } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
   it("kills and clears sclang process on startup timeout", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-timeout-"));
     try {
+      let dummySclang = process.env["ComSpec"] || "cmd.exe";
+      if (process.platform !== "win32") {
+        dummySclang = join(tempDir, "fake-sclang.sh");
+        writeFileSync(dummySclang, "#!/bin/sh\nsleep 10\n", "utf-8");
+        chmodSync(dummySclang, 0o755);
+      }
+
       const session = new SCSession(
         {
-          sclangPath: process.execPath,
-          scsynthPath: process.execPath,
+          sclangPath: dummySclang,
+          scsynthPath: dummySclang,
           scDir: tempDir,
           version: "test",
           isManaged: false
@@ -563,7 +664,7 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       assert.equal(session.isRunning(), false);
       assert.equal((session as unknown as { sclang: unknown }).sclang, null);
     } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });
