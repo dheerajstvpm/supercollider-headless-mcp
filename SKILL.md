@@ -66,6 +66,11 @@ claude mcp add supercollider -- npx -y supercollider-headless-mcp
 }
 ```
 
+### Removing the MCP Server & Local Data
+- **One-command cleanup (Windows / macOS / Linux):** `npx -y supercollider-headless-mcp --uninstall` (removes `~/.supercollider-mcp` runtime, synthdefs, and managed `sc3-plugins`; add `--remove-local-config` to also remove `"supercollider"` from `.vscode/mcp.json`, `.cursor/mcp.json`, `.cline/mcp_settings.json`, and project `SKILL.md`).
+- **Claude Code:** `claude mcp remove supercollider`
+- **Global client configs:** Remove the `"supercollider"` entry from your client's MCP settings and reload.
+
 ---
 
 ## Mandatory LLM Workflow (Follow This Order)
@@ -139,7 +144,7 @@ await mcp.callTool("export_scd_to_wav", {
 | `list_audio_files` | Safely list workspace audio samples (`.wav`, `.aiff`, `.flac`, `.ogg`) |
 | `load_audio_buffer` | Safely load a workspace sample into `~mcpBuffers[\key]` |
 | `list_and_configure_midi` | Initialize `MIDIClient`, list sources/destinations, connect inputs & open `MIDIOut` |
-| `manage_extensions` | List extensions/Quarks, install `sc3-plugins`, register workspace extension paths, install Quarks |
+| `manage_extensions` | List extensions/Quarks, install/uninstall `sc3-plugins`, add/remove workspace extension paths, install/uninstall Quarks |
 | `learn_supercollider` | Interactive curriculum, runnable starter `.scd` lessons, sound recipes, and official Tutorial/Guide index |
 | `stop_all` | Silence all sound (`CmdPeriod.run`, `Pdef`/`Tdef`/`Ndef`) while keeping engine warm (use `shutdown_engine` to stop `sclang`/`scsynth` completely) |
 | `list_and_set_audio_device` | List/switch audio output and input devices |
@@ -208,7 +213,7 @@ By default, `sclang` static security blocks `File`, `PathName`, `Archive`, `load
 
 - **Multi-file `.scd` projects**: Use `// @include "01_synths.scd"` or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` instead of `loadRelative` / `executeFile`.
 - **Sample loading**: Place audio files in the workspace, discover them with `list_audio_files`, and load them via `load_audio_buffer` into `~mcpBuffers[\key]` instead of `PathName` / `File`.
-- **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `add_include_path`, `install_quark`) instead of `Quarks.install` or `LanguageConfig`.
+- **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) instead of `Quarks.install` or `LanguageConfig`.
 - **Opt-in capabilities**: If the user explicitly needs `NetAddr` (OSC), direct `Quarks`/`LanguageConfig`, or `HID`/`SerialPort`, enable `allowOSC: true`, `allowQuarks: true`, or `allowHID: true` in `setup_engine` (or tell them to set `SUPERCOLLIDER_MCP_ALLOW_OSC=true` / `QUARKS=true` / `HID=true` in their MCP config). Only recommend `SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true` if they need arbitrary `File`/`PathName`/`executeFile`.
 - **Teaching users**: Use `learn_supercollider` (and `lookup_sc_docs` on `Guides/` or `Tutorials/`) to give hands-on, audible lessons and runnable recipes.
 

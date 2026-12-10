@@ -27,6 +27,7 @@ const MANAGE_EXTENSIONS_SCHEMA = z.object({
   action: z.enum([
     "list",
     "install_sc3_plugins",
+    "uninstall_sc3_plugins",
     "add_include_path",
     "remove_include_path",
     "install_quark",
@@ -152,10 +153,37 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
     };
   }
 
-  // install_sc3_plugins
+  // install_sc3_plugins / uninstall_sc3_plugins
+  const sc3Dir = join(EXTENSIONS_BASE, "sc3-plugins");
+
+  if (args.action === "uninstall_sc3_plugins") {
+    const scPath = toSclangPath(sc3Dir);
+    const regRes = await session.evaluate(`
+      LanguageConfig.removeIncludePath("${scPath}");
+      LanguageConfig.store(LanguageConfig.currentPath);
+      LanguageConfig.includePaths.collect(_.asString);
+    `);
+    if (regRes.error) throw new Error(regRes.error);
+
+    let removedFromDisk = false;
+    if (existsSync(sc3Dir)) {
+      rmSync(sc3Dir, { recursive: true, force: true });
+      removedFromDisk = true;
+    }
+
+    const recompiled = await restartSessionIfNeeded(args.recompile);
+    return {
+      success: true,
+      action: "uninstall_sc3_plugins",
+      removedFromDisk,
+      sc3PluginsDir: sc3Dir,
+      recompiled,
+      includePaths: regRes.returnValue
+    };
+  }
+
   const { platform: plt } = getPlatformInfo();
   const archName = getArchName();
-  const sc3Dir = join(EXTENSIONS_BASE, "sc3-plugins");
 
   if (!args.force && existsSync(sc3Dir)) {
     const scPath = toSclangPath(sc3Dir);
@@ -263,13 +291,13 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
 export const EXTENSION_TOOLS = [
   {
     name: "manage_extensions",
-    description: "List installed extensions/Quarks, install official sc3-plugins (JPverb, Greyhole, Decimator, MdaPiano, etc.), register workspace extension directories, or install/uninstall Quarks.",
+    description: "List installed extensions/Quarks, install or uninstall official sc3-plugins (JPverb, Greyhole, Decimator, MdaPiano, etc.), add/remove workspace extension directories, or install/uninstall Quarks.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["list", "install_sc3_plugins", "add_include_path", "remove_include_path", "install_quark", "uninstall_quark"],
+          enum: ["list", "install_sc3_plugins", "uninstall_sc3_plugins", "add_include_path", "remove_include_path", "install_quark", "uninstall_quark"],
           description: "Extension management action"
         },
         path: { type: "string", description: "Workspace extension directory path (for add_include_path / remove_include_path)" },

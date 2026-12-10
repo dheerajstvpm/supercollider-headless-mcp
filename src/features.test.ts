@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,6 +18,7 @@ import { SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
 import { playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
 import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
+import { uninstallManagedData } from "../dist/cli/uninstall.js";
 
 describe("scoped security capabilities", () => {
   afterEach(() => {
@@ -278,9 +279,14 @@ describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
       const toolsRes = await rpc("tools/list");
-      const toolNames = (toolsRes.tools as Array<{ name: string }>).map(t => t.name);
+      const toolsList = toolsRes.tools as Array<{ name: string; inputSchema?: { properties?: { action?: { enum?: string[] } } } }>;
+      const toolNames = toolsList.map(t => t.name);
       assert.ok(toolNames.includes("shutdown_engine"));
       assert.ok(toolNames.includes("setup_engine"));
+      const manageExtensionsTool = toolsList.find(t => t.name === "manage_extensions");
+      assert.ok(manageExtensionsTool?.inputSchema?.properties?.action?.enum?.includes("uninstall_sc3_plugins"));
+      assert.ok(manageExtensionsTool?.inputSchema?.properties?.action?.enum?.includes("remove_include_path"));
+      assert.ok(manageExtensionsTool?.inputSchema?.properties?.action?.enum?.includes("uninstall_quark"));
 
       const statusPayload = JSON.parse((await rpc("tools/call", { name: "get_status", arguments: {} })).content[0].text);
       assert.equal(statusPayload.success, true);
@@ -319,6 +325,105 @@ describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
     } finally {
       child.stdin.end();
       child.kill();
+    }
+  });
+});
+
+describe("CLI --uninstall & local config cleanup", () => {
+  it("removes ~/.supercollider-mcp and supercollider entries from local MCP configs without touching unrelated servers or skills", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-uninstall-"));
+    const fakeHome = join(tempRoot, "home");
+    const fakeProject = join(tempRoot, "project");
+    try {
+      mkdirSync(join(fakeHome, ".supercollider-mcp", "runtime"), { recursive: true });
+      mkdirSync(join(fakeHome, ".supercollider-mcp", "extensions", "sc3-plugins"), { recursive: true });
+      mkdirSync(join(fakeProject, ".vscode"), { recursive: true });
+      mkdirSync(join(fakeProject, ".cursor"), { recursive: true });
+
+      writeFileSync(
+        join(fakeProject, ".vscode", "mcp.json"),
+        JSON.stringify({
+          servers: {
+            supercollider: { command: "npx", args: ["-y", "supercollider-headless-mcp"] },
+            otherServer: { command: "node", args: ["other.js"] }
+          }
+        })
+      );
+      writeFileSync(
+        join(fakeProject, ".cursor", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            scAlias: { command: "npx", args: ["-y", "supercollider-headless-mcp"] }
+          }
+        })
+      );
+      writeFileSync(
+        join(fakeProject, "SKILL.md"),
+        "---\nname: supercollider-headless-mcp\n---\n# SuperCollider Headless MCP\n"
+      );
+
+      const report = uninstallManagedData({
+        homeDir: fakeHome,
+        cwd: fakeProject,
+        removeLocalConfig: true
+      });
+
+      assert.equal(report.removedManagedDir, true);
+      assert.equal(existsSync(join(fakeHome, ".supercollider-mcp")), false);
+      assert.deepEqual(report.updatedConfigs, [".vscode/mcp.json", ".cursor/mcp.json"]);
+      assert.equal(report.removedSkillFile, "SKILL.md");
+      assert.equal(existsSync(join(fakeProject, "SKILL.md")), false);
+
+      const vscodeJson = JSON.parse(readFileSync(join(fakeProject, ".vscode", "mcp.json"), "utf-8"));
+      assert.equal(vscodeJson.servers.supercollider, undefined);
+      assert.deepEqual(vscodeJson.servers.otherServer, { command: "node", args: ["other.js"] });
+
+      // Unrelated SKILL.md should not be removed
+      writeFileSync(join(fakeProject, "SKILL.md"), "# Unrelated Project Skill\n");
+      const secondReport = uninstallManagedData({
+        homeDir: fakeHome,
+        cwd: fakeProject,
+        removeLocalConfig: true
+      });
+      assert.equal(secondReport.removedManagedDir, false);
+      assert.equal(secondReport.removedSkillFile, null);
+      assert.equal(existsSync(join(fakeProject, "SKILL.md")), true);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --help and --uninstall flags via dist/index.js CLI", () => {
+    const helpRes = spawnSync(process.execPath, ["dist/index.js", "--help"], {
+      encoding: "utf-8"
+    });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--uninstall/);
+    assert.match(helpRes.stdout, /--remove-local-config/);
+
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-cli-uninst-"));
+    const fakeHome = join(tempRoot, "home");
+    const fakeProject = join(tempRoot, "project");
+    try {
+      mkdirSync(join(fakeHome, ".supercollider-mcp", "runtime"), { recursive: true });
+      mkdirSync(join(fakeProject, ".vscode"), { recursive: true });
+      writeFileSync(
+        join(fakeProject, ".vscode", "mcp.json"),
+        JSON.stringify({ servers: { supercollider: { command: "npx", args: ["-y", "supercollider-headless-mcp"] } } })
+      );
+
+      const indexScript = join(process.cwd(), "dist", "index.js");
+      const uninstRes = spawnSync(process.execPath, [indexScript, "--uninstall", "--remove-local-config"], {
+        cwd: fakeProject,
+        env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+        encoding: "utf-8"
+      });
+      assert.equal(uninstRes.status, 0);
+      assert.equal(existsSync(join(fakeHome, ".supercollider-mcp")), false);
+      assert.match(uninstRes.stdout, /Removed managed SuperCollider runtime/);
+      assert.match(uninstRes.stdout, /\.vscode\/mcp\.json/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });

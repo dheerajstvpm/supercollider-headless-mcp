@@ -70,6 +70,27 @@ That's it. The server automatically:
 }
 ```
 
+---
+
+## 🗑 Removing the MCP Server & Local Cache
+
+Run the built-in cross-platform uninstall command to remove the downloaded SuperCollider runtime, synthdefs, and managed `sc3-plugins` (`~/.supercollider-mcp`):
+
+```bash
+npx -y supercollider-headless-mcp --uninstall
+```
+
+To **also** strip `"supercollider"` from project-local `.vscode/mcp.json`, `.cursor/mcp.json`, `.cline/mcp_settings.json`, and remove a project `SKILL.md` in the current directory:
+
+```bash
+npx -y supercollider-headless-mcp --uninstall --remove-local-config
+```
+
+Then remove any client-level registration if applicable:
+- **Claude Code:** `claude mcp remove supercollider`
+- **Global MCP settings (Claude Desktop / Windsurf / global config):** Delete the `"supercollider"` entry and reload the client.
+- **Global npm package (only if installed with `-g`):** `npm uninstall -g supercollider-headless-mcp`
+
 ## 🛠 Available Tools
 
 ### 1. `setup_engine` *(Optional — Auto-Starts by Default)*
@@ -352,7 +373,22 @@ Safely discover workspace audio samples (`.wav`, `.aiff`, `.flac`, `.ogg`) and l
 Initialize `MIDIClient`, list MIDI sources/destinations, connect inputs, and open `MIDIOut` ports into `~mcpMidiOut`.
 
 ### 19. `manage_extensions` ⭐ NEW
-List installed extensions/Quarks, install official `sc3-plugins` (`JPverb`, `Greyhole`, `Decimator`, `MdaPiano`, etc.), register workspace extension directories, or install/uninstall Quarks.
+List installed extensions/Quarks, install or uninstall official `sc3-plugins` (`JPverb`, `Greyhole`, `Decimator`, `MdaPiano`, etc.), add/remove workspace extension directories, or install/uninstall Quarks.
+
+```typescript
+// List currently loaded extension paths & Quarks
+await mcp.callTool("manage_extensions", { action: "list" });
+
+// Install extensions / Quarks
+await mcp.callTool("manage_extensions", { action: "install_sc3_plugins" });
+await mcp.callTool("manage_extensions", { action: "add_include_path", path: "extensions/my-synths" });
+await mcp.callTool("manage_extensions", { action: "install_quark", quarkName: "Vowel" });
+
+// Remove / uninstall extensions / Quarks
+await mcp.callTool("manage_extensions", { action: "uninstall_sc3_plugins" });
+await mcp.callTool("manage_extensions", { action: "remove_include_path", path: "extensions/my-synths" });
+await mcp.callTool("manage_extensions", { action: "uninstall_quark", quarkName: "Vowel" });
+```
 
 ### 20. `learn_supercollider` ⭐ NEW
 Interactive SuperCollider curriculum, ready-to-tweak sound recipes (303 acid bass, granular cloud, Karplus-Strong pluck, supersaw pad, FM bell), runnable starter `.scd` code, and an index of official HelpSource Tutorials & Guides.
@@ -560,7 +596,7 @@ For safety when an LLM runs `sclang`, the server runs a static security guard (`
 |---------------------|-------------------|------------------|
 | Split songs into multiple `.scd` files | `loadRelative`, `executeFile` | Add `// @include "01_synths.scd"` in your `.scd` file or pass `includeFiles` to `play_scd_file` / `export_scd_to_wav` |
 | Scan & load audio samples | `PathName`, `File` | Put samples in your workspace, list them with `list_audio_files`, and load via `load_audio_buffer` into `~mcpBuffers[\key]` |
-| Install `sc3-plugins` or Quarks | `Quarks`, `LanguageConfig` | Call `manage_extensions` (`install_sc3_plugins`, `add_include_path`, `install_quark`) |
+| Install or remove `sc3-plugins`, Quarks, or extension paths | `Quarks`, `LanguageConfig` | Call `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) |
 | Offline NRT audio export | `Score.recordNRT`, `prepareForRecord` | Call `export_scd_to_wav` or `export_wav` (`renderMode: "auto"` or `"nrt"`) |
 
 ### 2. Scoped Opt-Ins (OSC, Quarks, Hardware)

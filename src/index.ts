@@ -12,6 +12,7 @@ import {
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { provisionRuntime } from "./runtime/provisioner.js";
+import { handleCliFlags } from "./cli/uninstall.js";
 import {
   ensureGlobalSession,
   getGlobalSession,
@@ -184,13 +185,13 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
    → set_control: live node/group/bus/Ndef/tempo/limiter tweaks without rewriting files
    → list_audio_files & load_audio_buffer: discover & load workspace samples into ~mcpBuffers
    → list_and_configure_midi: inspect & connect MIDI ports
-   → manage_extensions: install sc3-plugins, Quarks, or register workspace extension paths
+   → manage_extensions: install/uninstall sc3-plugins, Quarks, or add/remove workspace extension paths
 
 === SANDBOX, SAFE ALTERNATIVES & OPT-INS ===
 - Do NOT use blocked primitives in user code: File/PathName/Archive, loadRelative/executeFile, NetAddr, Quarks/LanguageConfig, or unixCmd/Pipe.
 - Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles instead of loadRelative/executeFile.
 - Audio samples: put files in the workspace, discover with list_audio_files, load into ~mcpBuffers[\\key] with load_audio_buffer.
-- Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark).
+- Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark, uninstall_sc3_plugins, remove_include_path, uninstall_quark).
 - Need external OSC (NetAddr), direct Quarks code, or HID/SerialPort? Enable allowOSC / allowQuarks / allowHID in setup_engine (or SUPERCOLLIDER_MCP_ALLOW_OSC/QUARKS/HID=true), or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true for full unrestricted sclang.
 
 === LEARNING SUPERCOLLIDER ===
@@ -1131,16 +1132,21 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 }
 
-const server = new SuperColliderMCPServer();
-server.run().catch(console.error);
+const cliResult = handleCliFlags(process.argv.slice(2));
+if (cliResult.handled) {
+  process.exitCode = cliResult.exitCode;
+} else {
+  const server = new SuperColliderMCPServer();
+  server.run().catch(console.error);
 
-// Handle graceful shutdown
-process.on("SIGINT", async () => {
-  await shutdownGlobalSession();
-  process.exit(0);
-});
+  // Handle graceful shutdown
+  process.on("SIGINT", async () => {
+    await shutdownGlobalSession();
+    process.exit(0);
+  });
 
-process.on("SIGTERM", async () => {
-  await shutdownGlobalSession();
-  process.exit(0);
-});
+  process.on("SIGTERM", async () => {
+    await shutdownGlobalSession();
+    process.exit(0);
+  });
+}
