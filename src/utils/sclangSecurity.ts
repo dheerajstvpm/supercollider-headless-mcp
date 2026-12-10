@@ -7,6 +7,28 @@
 
 export type SecurityCapability = "osc" | "quarks" | "hid" | "score";
 
+const UNSAFE_AUDIO_DEVICE_CHARS = /[\x00-\x1f\x7f"'\\`$%;&|><!*?{}~^]/;
+
+/**
+ * Validate an audio device name or index passed to ServerOptions (-H) before
+ * interpolating it into sclang startup/reboot code (ServerOptions.asOptionsString
+ * wraps device names with String.quote and passes them to unixCmd).
+ */
+export function assertSafeAudioDeviceName(value: string, fieldName: string = "device"): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Invalid ${fieldName}: audio device name cannot be empty.`);
+  }
+  if (value.length > 256) {
+    throw new Error(`Invalid ${fieldName}: audio device name exceeds 256 characters.`);
+  }
+  if (UNSAFE_AUDIO_DEVICE_CHARS.test(value)) {
+    throw new Error(
+      `Security policy blocked ${fieldName}: audio device name contains disallowed quote, escape, or shell metacharacters.`
+    );
+  }
+  return value;
+}
+
 export function isUnverifiedDownloadAuthorized(): boolean {
   if (isUnsafeSclangAllowed()) {
     return true;
@@ -156,8 +178,8 @@ export function getAllowedScoreCommands(): string[] {
 
 const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   {
-    label: "OS process execution (unixCmd/systemCmd/runInTerminal)",
-    pattern: /\b(unixCmd|prUnixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines|runInTerminal)\b/
+    label: "OS process execution (unixCmd/systemCmd/runInTerminal/Git)",
+    pattern: /\b(unixCmd|prUnixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines|runInTerminal|Git)\b/
   },
   {
     label: "OS pipe execution (Pipe)",
@@ -165,7 +187,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Filesystem, archive, History, or SoundFile class (File/PathName/Archive/History/SoundFile)",
-    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile|History|SCDoc)\b/,
+    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile|History|SCDoc|SCDocHTMLRenderer|SCDocParser|SCDocEntry|SCDocNode)\b/,
     alternative: "Use list_audio_files, load_audio_buffer (~mcpBuffers), analyze_audio, or create_scd_file for workspace-safe file access.",
     allowSymbolOptIn: true
   },
@@ -176,7 +198,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Direct disk read/write method (.read/.write)",
-    pattern: /\b(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/,
+    pattern: /\b(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(|\.\s*(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\b/,
     alternative: "Use load_audio_buffer (for samples into ~mcpBuffers) or export_wav / export_scd_to_wav (for audio output).",
     allowSymbolOptIn: true
   },
@@ -210,8 +232,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     capability: "osc"
   },
   {
-    label: "Raw OSC messaging (sendMsg/sendBundle/addr)",
-    pattern: /\b(sendMsg|listSendMsg|sendBundle|listSendBundle|sendRaw|sendStatusMsg)\b|\.\s*addr\b|\baddr\s*\(/,
+    label: "Raw OSC messaging or UDP port control (sendMsg/sendBundle/addr/openUDPPort)",
+    pattern: /\b(sendMsg|listSendMsg|sendBundle|listSendBundle|sendRaw|sendStatusMsg|openUDPPort|prOpenOSCUDPPort|prOpenRawUDPPort)\b|\.\s*addr\b|\baddr\s*\(/,
     capability: "osc",
     alternative: "Use set_control for live node/group/bus/Ndef parameter updates."
   },
@@ -235,12 +257,12 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     pattern: /~mcp(?!Buffers\b|MidiOut\b)[A-Za-z0-9_]*/
   },
   {
-    label: "Server or Score executable override (.program)",
-    pattern: /\b(Server|Score)\s*\.\s*program\b|\.\s*program\s*=|\bprogram_\s*\(/
+    label: "Server or Score executable/options override (.program/.bindAddress/.ugenPluginsPath)",
+    pattern: /\b(Server|Score)\s*\.\s*(program|new|remote|fromName)\b|\bServer\s*\(|\.\s*(program|bindAddress|ugenPluginsPath|restrictedPath|inputStreamsEnabled|outputStreamsEnabled|device|outDevice|inDevice|protocol)\s*=(?!=)|\b(program_|bindAddress_|ugenPluginsPath_|restrictedPath_|inputStreamsEnabled_|outputStreamsEnabled_|device_|outDevice_|inDevice_|protocol_)\s*\(/
   },
   {
     label: "Main/Server/process lifecycle or OS control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(|\.\s*(exit|quit)\b|\b(exit|quit)\s*\(/,
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile|openUDPPort|prOpenOSCUDPPort|prOpenRawUDPPort)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS|openDocument|openHTMLFile)\b|\bopen\s*\(|\.\s*(exit|quit|boot|reboot|bootServerApp|bootInProcess)\b|\b(exit|quit|boot|reboot|bootServerApp|bootInProcess)\s*\(/,
     alternative: "Use stop_all to silence audio or shutdown_engine to stop the server cleanly.",
     allowSymbolOptIn: true
   },
@@ -255,13 +277,17 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     allowSymbolOptIn: true
   },
   {
-    label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod)",
-    pattern: /\b(asClass|findMethod|findRespondingMethodFor|findOverriddenMethod|allClasses|allSubclasses|subclasses|superclasses|superclassesDo|nextclass|ownerClass|classVars|instVarAt|instVarPut|instVarSize|slotAt|slotPut|slotKey|slotIndex|slotsDo|slotValuesDo|getSlots|setSlots|getBackTrace|dumpBackTrace|dumpDetailedBackTrace|dumpByteCodes|dumpClassSubtree|Class|Meta_Class)\b|\.\s*methods\b/,
+    label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod/ObjectTable)",
+    pattern: /\b(asClass|findMethod|findRespondingMethodFor|findOverriddenMethod|allClasses|allSubclasses|subclasses|superclasses|superclassesDo|nextclass|ownerClass|classVars|instVarAt|instVarPut|instVarSize|slotAt|slotPut|slotKey|slotIndex|slotsDo|slotValuesDo|getSlots|setSlots|getBackTrace|dumpBackTrace|dumpDetailedBackTrace|dumpByteCodes|dumpClassSubtree|Class|Meta_Class|ObjectTable)\b|\.\s*methods\b/,
     alternative: "Use the inspect_sc_class tool for class and method introspection."
   },
   {
     label: "Dynamic method dispatch (perform/Message/MethodQuote/applyTo)",
-    pattern: /\b(perform|performList|performMsg|performArgs|tryPerform|objectPerform|performWithEnvir|performKeyValuePairs|superPerform|superPerformList|superPerformArgs|multiChannelPerform|functionPerformList|doListOp|applyTo|Message|MethodQuote)\b/
+    pattern: /\b(perform|performList|performMsg|performArgs|tryPerform|objectPerform|objPerform|performInPlace|doFunctionPerform|performWithEnvir|performKeyValuePairs|superPerform|superPerformList|superPerformArgs|multiChannelPerform|functionPerformList|doListOp|applyTo|Message|MethodQuote)\b/
+  },
+  {
+    label: "Unsafe Event dispatch or buffer I/O event type",
+    pattern: /\b(allocWrite|allocRead|setProperties|midiEventFunctions|schedBundle|schedBundleArray)\b|\btype\s*:\s*\\(cue|load|read)\b|\\type\s*,\s*\\(cue|load|read)\b/
   },
   {
     label: "Function.newFrom",

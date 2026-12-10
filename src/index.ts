@@ -61,17 +61,31 @@ import {
 import {
   assertChecksumDownloadPolicy,
   assertHostCapabilityAuthorized,
+  assertSafeAudioDeviceName,
   assertSafeSclangCode,
   setSessionSecurityCapabilities
 } from "./utils/sclangSecurity.js";
+
+function safeAudioDeviceSchema(fieldName: string) {
+  return z.string().max(256).superRefine((val, ctx) => {
+    try {
+      assertSafeAudioDeviceName(val, fieldName);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }).optional();
+}
 
 const SETUP_ENGINE_SCHEMA = z.object({
   forceReprovision: z.boolean().optional().default(false),
   sampleRate: z.number().int().min(8000).max(384000).optional().default(48000),
   blockSize: z.number().int().min(1).max(8192).optional().default(64),
-  device: z.string().max(256).optional(),
-  outDevice: z.string().max(256).optional(),
-  inDevice: z.string().max(256).optional(),
+  device: safeAudioDeviceSchema("device"),
+  outDevice: safeAudioDeviceSchema("outDevice"),
+  inDevice: safeAudioDeviceSchema("inDevice"),
   numOutputBusChannels: z.number().int().min(1).max(128).optional().default(2),
   numInputBusChannels: z.number().int().min(0).max(128).optional().default(2),
   memSize: z.number().int().min(8192).max(2097152).optional().default(65536),
@@ -101,9 +115,9 @@ const STOP_ALL_SCHEMA = z.object({});
 const SHUTDOWN_ENGINE_SCHEMA = z.object({});
 
 const LIST_AND_SET_AUDIO_DEVICE_SCHEMA = z.object({
-  setDevice: z.string().max(256).optional(),
-  setOutDevice: z.string().max(256).optional(),
-  setInDevice: z.string().max(256).optional()
+  setDevice: safeAudioDeviceSchema("setDevice"),
+  setOutDevice: safeAudioDeviceSchema("setOutDevice"),
+  setInDevice: safeAudioDeviceSchema("setInDevice")
 });
 
 const EXPORT_WAV_SCHEMA = z.object({

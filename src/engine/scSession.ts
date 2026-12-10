@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 import {
+  assertSafeAudioDeviceName,
   assertSafeSclangCode,
   getAllowedScoreCommands,
   isUnsafeSclangAllowed,
@@ -16,6 +17,7 @@ import {
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
 const MAX_LOG_ENTRIES = 500;
+export const MAX_REALTIME_RENDER_SECONDS = 300;
 
 const SAFE_CHILD_ENV_KEYS = [
   "PATH", "Path",
@@ -247,7 +249,7 @@ function clampInt(val: number | undefined, fallback: number, min: number, max: n
   return Math.min(Math.max(Math.trunc(val), min), max);
 }
 
-function buildStartupCode(options: SessionOptions): string {
+export function buildStartupCode(options: SessionOptions): string {
   const numOutCh = clampInt(options.numOutputBusChannels, 2, 1, 128);
   const numInCh = clampInt(options.numInputBusChannels, 2, 0, 128);
   const memSize = clampInt(options.memSize, 65536, 8192, 2097152);
@@ -268,9 +270,15 @@ function buildStartupCode(options: SessionOptions): string {
     options.blockSize !== undefined && Number.isFinite(options.blockSize) && options.blockSize > 0
       ? `s.options.blockSize = ${Math.trunc(options.blockSize)};`
       : "";
-  const deviceLine = options.device ? `s.options.device = "${escapeSclangString(options.device)}";` : "";
-  const outDeviceLine = options.outDevice ? `s.options.outDevice = "${escapeSclangString(options.outDevice)}";` : "";
-  const inDeviceLine = options.inDevice ? `s.options.inDevice = "${escapeSclangString(options.inDevice)}";` : "";
+  const deviceLine = options.device
+    ? `s.options.device = "${escapeSclangString(assertSafeAudioDeviceName(options.device, "device"))}";`
+    : "";
+  const outDeviceLine = options.outDevice
+    ? `s.options.outDevice = "${escapeSclangString(assertSafeAudioDeviceName(options.outDevice, "outDevice"))}";`
+    : "";
+  const inDeviceLine = options.inDevice
+    ? `s.options.inDevice = "${escapeSclangString(assertSafeAudioDeviceName(options.inDevice, "inDevice"))}";`
+    : "";
   const engineLine = options.useSupernova
     ? `Server.supernova;\n${options.supernovaPath ? `Server.program = "${toSclangPath(options.supernovaPath)}";` : ""}`
     : `Server.scsynth;`;
@@ -419,6 +427,50 @@ s.waitForBoot({
   };
   ServerTree.add(~mcpStartLimiter, s);
   ~mcpStartLimiter.value;
+
+  ${isUnsafeSclangAllowed() ? "" : `
+  // Strip unsafe Event dispatch and buffer file-I/O event types in sandboxed mode
+  [\\setProperties, \\allocWrite, \\allocRead, \\cue, \\load, \\read].do { |k|
+    Event.removeEventType(k);
+  };
+  Event.addEventType(\\midi, { |server|
+    var freqs, lag, dur, sustain, strum;
+    var bndl, midiout, hasGate, midicmd;
+    midiout = ~midiout.value;
+    if (midiout.isKindOf(MIDIOut).not) {
+      Error("Security policy blocked \\\\midi event: midiout must be a MIDIOut instance.").throw;
+    };
+    ~midiEventFunctions = Event.partialEvents.midiEvent[\\midiEventFunctions];
+    freqs = ~freq = ~detunedFreq.value;
+    ~amp = ~amp.value;
+    ~midinote = (freqs.cpsmidi).round(1).asInteger;
+    strum = ~strum;
+    lag = ~lag;
+    sustain = ~sustain = ~sustain.value;
+    ~uid ?? { ~uid = midiout.uid };
+    hasGate = ~hasGate ? true;
+    midicmd = ~midicmd;
+    if (~midiEventFunctions[midicmd].isNil) {
+      Error("Security policy blocked \\\\midi event: unsupported midicmd.").throw;
+    };
+    bndl = ~midiEventFunctions[midicmd].valueEnvir.asCollection;
+    bndl = bndl.asControlInput.flop;
+    bndl.do { |msgArgs, i|
+      var latency = i * strum + lag;
+      if (latency == 0.0) {
+        midiout.performList(midicmd, msgArgs)
+      } {
+        thisThread.clock.sched(latency, {
+          midiout.performList(midicmd, msgArgs);
+        })
+      };
+      if (hasGate and: { midicmd === \\noteOn }) {
+        thisThread.clock.sched(sustain + latency, {
+          midiout.noteOff(*msgArgs)
+        });
+      };
+    };
+  });`}
 
   s.sync;
   ~mcpReady = true;
@@ -756,35 +808,39 @@ s.waitForBoot({
       if (renderMode == "nrt") {
         exportError = "NRT mode requested, but code did not produce a Score or Pattern/Pdef.";
       } {
-        "FALLBACK_TO_SERVER_RECORDING".postln;
-        Pdef.all.do(_.stop);
-        Tdef.all.do(_.stop);
-        s.defaultGroup.freeAll;
-        s.sync;
-
-        s.recHeaderFormat = headerFormat;
-        s.recSampleFormat = sampleFormat;
-        s.prepareForRecord(filePath, channels);
-        s.sync;
-        s.record(numChannels: channels);
-        s.sync;
-
-        try {
-          userFn.value;
+        if (dur > ${MAX_REALTIME_RENDER_SECONDS}) {
+          exportError = "Realtime fallback recording exceeds maximum duration (${MAX_REALTIME_RENDER_SECONDS}s). Use an NRT Score or Pattern/Pdef for longer renders.";
+        } {
+          "FALLBACK_TO_SERVER_RECORDING".postln;
+          Pdef.all.do(_.stop);
+          Tdef.all.do(_.stop);
+          s.defaultGroup.freeAll;
           s.sync;
-        } { |e|
-          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
-        };
 
-        dur.wait;
-        s.stopRecording;
-        Pdef.all.do(_.stop);
-        Tdef.all.do(_.stop);
-        s.defaultGroup.freeAll;
-        0.5.wait;
-        s.sync;
-        usedMode = "realtime";
-        "SERVER_RECORDING_COMPLETE".postln;
+          s.recHeaderFormat = headerFormat;
+          s.recSampleFormat = sampleFormat;
+          s.prepareForRecord(filePath, channels);
+          s.sync;
+          s.record(numChannels: channels);
+          s.sync;
+
+          try {
+            userFn.value;
+            s.sync;
+          } { |e|
+            exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+          };
+
+          dur.wait;
+          s.stopRecording;
+          Pdef.all.do(_.stop);
+          Tdef.all.do(_.stop);
+          s.defaultGroup.freeAll;
+          0.5.wait;
+          s.sync;
+          usedMode = "realtime";
+          "SERVER_RECORDING_COMPLETE".postln;
+        };
       };
     };
 
@@ -1267,13 +1323,16 @@ export class SCSession extends EventEmitter {
   async setAudioDevices(opts: { device?: string; outDevice?: string; inDevice?: string }): Promise<void> {
     const lines: string[] = ["var cond = Condition.new;"];
     if (opts.device !== undefined) {
-      lines.push(`s.options.device = "${escapeSclangString(opts.device)}";`);
+      const safeDevice = assertSafeAudioDeviceName(opts.device, "setDevice");
+      lines.push(`s.options.device = "${escapeSclangString(safeDevice)}";`);
     }
     if (opts.outDevice !== undefined) {
-      lines.push(`s.options.outDevice = "${escapeSclangString(opts.outDevice)}";`);
+      const safeOut = assertSafeAudioDeviceName(opts.outDevice, "setOutDevice");
+      lines.push(`s.options.outDevice = "${escapeSclangString(safeOut)}";`);
     }
     if (opts.inDevice !== undefined) {
-      lines.push(`s.options.inDevice = "${escapeSclangString(opts.inDevice)}";`);
+      const safeIn = assertSafeAudioDeviceName(opts.inDevice, "setInDevice");
+      lines.push(`s.options.inDevice = "${escapeSclangString(safeIn)}";`);
     }
     lines.push(`
       s.reboot({
@@ -1301,6 +1360,11 @@ export class SCSession extends EventEmitter {
     assertSafeSclangCode(opts.code, opts.securityContext ?? "render_audio", opts.securityOverrides);
     if (!Number.isFinite(duration) || duration <= 0 || duration > 3600) {
       throw new Error("Invalid export duration: must be a finite number between 0 and 3600 seconds.");
+    }
+    if (renderMode === "realtime" && duration > MAX_REALTIME_RENDER_SECONDS) {
+      throw new Error(
+        `Invalid realtime export duration (${duration}s): realtime recording is capped at ${MAX_REALTIME_RENDER_SECONDS} seconds. Use NRT mode for longer renders.`
+      );
     }
     if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 384000) {
       throw new Error("Invalid sampleRate: must be between 8000 and 384000 Hz.");

@@ -16,7 +16,8 @@ const BLOCKED_RELATIVE_SEGMENTS = new Set([
 ]);
 
 const BLOCKED_BASENAMES = new Set([
-  "startup.scd"
+  "startup.scd",
+  "startup.sc"
 ]);
 
 /**

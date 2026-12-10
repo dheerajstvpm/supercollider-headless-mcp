@@ -19,6 +19,7 @@ import {
   assertNotSymlink
 } from "../dist/utils/pathSecurity.js";
 import {
+  assertSafeAudioDeviceName,
   assertSafeSclangCode,
   getAllowedScoreCommands,
   getAllowedSclangSymbols,
@@ -37,7 +38,9 @@ import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
 import { manageExtensions } from "../dist/tools/extensions.js";
 import {
   SCSession,
+  MAX_REALTIME_RENDER_SECONDS,
   buildSafeChildEnv,
+  buildStartupCode,
   buildEvalWrapper,
   buildRenderScript,
   prepareManagedSessionDirs
@@ -76,6 +79,7 @@ describe("pathSecurity", () => {
     assert.throws(() => resolveSafeWorkspacePath(".git/hooks/pre.scd"), /restricted/);
     assert.throws(() => resolveSafeWorkspacePath(".ssh/key.scd"), /restricted/);
     assert.throws(() => resolveSafeWorkspacePath("startup.scd"), /restricted/);
+    assert.throws(() => resolveSafeWorkspacePath("startup.sc"), /restricted/);
   });
 
   it("blocks dangling directory junction/symlink escape", (t) => {
@@ -344,7 +348,32 @@ describe("sclangSecurity", () => {
       `Score([[0.0, [\\s_new, \\kick, 1000]]]).saveToFile("/tmp/evil.txt");`,
       `Score([[0.0, [\\s_new, \\kick, 1000]]]).writeOSCFile("/tmp/evil.osc");`,
       `Score.writeFromFile("/etc/passwd", "/tmp/evil.osc");`,
-      `Score.recordNRTThen([], "/tmp/a.osc", "/tmp/a.wav");`
+      `Score.recordNRTThen([], "/tmp/a.osc", "/tmp/a.wav");`,
+      `ObjectTable.put(1, "whoami"); ObjectTable.objPerform(1, ("unix" ++ "Cmd").asSymbol);`,
+      `["whoami"].performInPlace(("unix" ++ "Cmd").asSymbol, 0, 0, []);`,
+      `Git(".").git(["&& whoami"]);`,
+      `"calc.exe".openDocument;`,
+      `"https://example.com".openHTMLFile;`,
+      `SCDocHTMLRenderer.renderToFile("/tmp/evil.html", nil, nil);`,
+      `Library.write;`,
+      `Library.read;`,
+      `s.options.bindAddress = "127.0.0.1; id";`,
+      `s.options.ugenPluginsPath = "/tmp/evil";`,
+      `s.options.restrictedPath = "/tmp/evil";`,
+      `s.options.device = "\"; id; #";`,
+      `s.reboot;`,
+      `s.boot;`,
+      `Server.new(\\evil);`,
+      `Server(\\evil);`,
+      `(type: \\allocWrite, path: "/tmp/pwn.wav", numFrames: 1024, numChannels: 1).play;`,
+      `(type: \\allocRead, path: "/etc/passwd").play;`,
+      `(type: \\setProperties, receiver: Server, args: [\\program], program: "/bin/sh").play;`,
+      `(type: \\cue, path: "/etc/passwd").play;`,
+      `(type: \\load, filename: "/etc/passwd").play;`,
+      `(type: \\read, filename: "/etc/passwd").play;`,
+      `Pbind(\\type, \\cue, \\path, "/etc/passwd").play;`,
+      `(type: \\midi, midiout: "whoami", midiEventFunctions: IdentityDictionary.new).play;`,
+      `Main.openUDPPort(57120);`
     ];
 
     for (const snippet of bypassSnippets) {
@@ -382,8 +411,9 @@ describe("sclangSecurity", () => {
 
     const safeSnippets = [
       `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0, exit=0, quit=0, path=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0, exit=0, quit=0, path=0, boot=0, device=0, protocol=0, read=0, write=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
       `if (buf.path == "kick.wav") { buf.bufnum };`,
+      `s.waitForBoot({ s.sync; Server.default.sampleRate; });`,
       `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
       `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
       `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
@@ -483,6 +513,28 @@ describe("capability escalation and env isolation", () => {
       });
       assert.equal(unverifiedRes.isError, true);
       assert.match(unverifiedRes.content[0].text, /Security policy blocked setup_engine/);
+
+      for (const field of ["device", "outDevice", "inDevice"]) {
+        await assert.rejects(
+          () =>
+            rpc("tools/call", {
+              name: "setup_engine",
+              arguments: { [field]: `"; calc.exe; #` }
+            }),
+          /Security policy blocked/
+        );
+      }
+
+      for (const field of ["setDevice", "setOutDevice", "setInDevice"]) {
+        await assert.rejects(
+          () =>
+            rpc("tools/call", {
+              name: "list_and_set_audio_device",
+              arguments: { [field]: `" & whoami & "` }
+            }),
+          /Security policy blocked/
+        );
+      }
     } finally {
       child.stdin.end();
       child.kill();
@@ -910,6 +962,116 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       assert.equal(existsSync(first.synthDefDir), true);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("validates audio device names against shell injection across helper, startup code, and setAudioDevices", async () => {
+    for (const valid of [
+      "MME : Speakers (Realtek(R) Audio)",
+      "ASIO : Focusrite USB ASIO",
+      "hw:0,0",
+      "BlackHole 2ch",
+      "default",
+      "0"
+    ]) {
+      assert.equal(assertSafeAudioDeviceName(valid), valid);
+    }
+
+    for (const bad of [
+      `"; calc.exe; #`,
+      `" & whoami & "`,
+      "$(whoami)",
+      "`id`",
+      "%COMSPEC%",
+      "foo\\bar",
+      "dev\nline",
+      ""
+    ]) {
+      assert.throws(() => assertSafeAudioDeviceName(bad), /Security policy blocked|cannot be empty/);
+    }
+
+    assert.throws(
+      () =>
+        buildStartupCode({
+          sclangPath: "sclang",
+          scsynthPath: "scsynth",
+          scDir: "/tmp/sc",
+          device: `"; id; #`
+        }),
+      /Security policy blocked device/
+    );
+
+    const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-dev-"));
+    try {
+      const session = new SCSession({
+        sclangPath: process.execPath,
+        scsynthPath: process.execPath,
+        scDir: tempDir,
+        version: "test",
+        isManaged: false
+      });
+      await assert.rejects(
+        () => session.setAudioDevices({ outDevice: `" & calc.exe & "` }),
+        /Security policy blocked setOutDevice/
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hardens Event.default eventTypes on startup and caps realtime render duration", async () => {
+    const prevUnsafe = process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+    delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+    try {
+      const startup = buildStartupCode({
+        sclangPath: "sclang",
+        scsynthPath: "scsynth",
+        scDir: "/tmp/sc"
+      });
+      assert.ok(startup.includes("Event.removeEventType(k)"));
+      assert.ok(startup.includes("midiout.isKindOf(MIDIOut).not"));
+
+      const script = buildRenderScript({
+        sclangOutPath: "/tmp/out.wav",
+        sclangOscPath: "/tmp/nrt.osc",
+        sampleRate: 48000,
+        headerFormat: "wav",
+        sampleFormat: "int24",
+        channels: 2,
+        duration: 600,
+        renderMode: "auto",
+        escapedCode: "SinOsc.ar(440);",
+        memSize: 65536,
+        numWireBufs: 512,
+        enforceSafeScore: true
+      });
+      assert.ok(script.includes(`if (dur > ${MAX_REALTIME_RENDER_SECONDS})`));
+
+      const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-rtcap-"));
+      try {
+        const session = new SCSession({
+          sclangPath: process.execPath,
+          scsynthPath: process.execPath,
+          scDir: tempDir,
+          version: "test",
+          isManaged: false
+        });
+        await assert.rejects(
+          () =>
+            session.renderAudioFile({
+              code: "SinOsc.ar(440);",
+              outputPath: "out.wav",
+              duration: MAX_REALTIME_RENDER_SECONDS + 1,
+              renderMode: "realtime"
+            }),
+          /realtime recording is capped/
+        );
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    } finally {
+      if (prevUnsafe === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+      else process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"] = prevUnsafe;
     }
   });
 });
