@@ -62,7 +62,7 @@ interface BlockedRule {
 const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   {
     label: "OS process execution (unixCmd/systemCmd/runInTerminal)",
-    pattern: /\b(unixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines|runInTerminal)\b/
+    pattern: /\b(unixCmd|prUnixCmd|systemCmd|unixCmdGetStdOut|unixCmdGetStdOutLines|runInTerminal)\b/
   },
   {
     label: "OS pipe execution (Pipe)",
@@ -74,7 +74,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Archive, History, file-parsing, or path-standardization method",
-    pattern: /\b(writeArchive|readArchive|loadArchive|standardizePath|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile)\b/
+    pattern: /\b(writeArchive|readArchive|loadArchive|writeTextArchive|readTextArchive|writeBinaryArchive|readBinaryArchive|asTextArchive|asBinaryArchive|standardizePath|realPath|absolutePath|pathMatch|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile)\b|\.\s*mkdir\b|\bmkdir\s*\(/
   },
   {
     label: "Direct disk read/write method (.read/.write)",
@@ -86,7 +86,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Quarks or LanguageConfig class",
-    pattern: /\b(LanguageConfig|Quarks|Quark)\b/,
+    pattern: /\b(LanguageConfig|Quarks|Quark)\b|\.\s*(include|exclude)\b|\b(include|exclude)\s*\(/,
     capability: "quarks"
   },
   {
@@ -119,7 +119,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "IDE, process, or interpreter control primitive",
-    pattern: /\b(Document|thisProcess|Interpreter|Process|topEnvironment|currentEnvironment)\b/
+    pattern: /\b(Document|thisProcess|thisMethod|Interpreter|Process|topEnvironment|currentEnvironment|envirGet|envirPut)\b/
   },
   {
     label: "Internal MCP session environment symbol",
@@ -131,11 +131,11 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Main lifecycle/file/OS control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|openTextFile|openOS)\b|\bopen\s*\(/
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(/
   },
   {
     label: "Platform directory or process control",
-    pattern: /\bPlatform\s*\.\s*(killAll|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b|\b(killAll|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b/
+    pattern: /\bPlatform\s*\.\s*(killAll|killProcessByID|clearMetadata|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b|\b(killAll|killProcessByID|clearMetadata|userHomeDir|userAppSupportDir|systemAppSupportDir|userConfigDir|resourceDir)\b/
   },
   {
     label: "Dynamic code evaluation (compile/interpret/executeFile/load)",
@@ -143,11 +143,11 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod)",
-    pattern: /\b(asClass|findMethod|findRespondingMethodFor|allClasses|allSubclasses|subclasses|Class|Meta_Class)\b/
+    pattern: /\b(asClass|findMethod|findRespondingMethodFor|findOverriddenMethod|allClasses|allSubclasses|subclasses|superclasses|superclassesDo|nextclass|ownerClass|classVars|instVarAt|instVarPut|instVarSize|slotAt|slotPut|slotKey|slotIndex|slotsDo|slotValuesDo|getSlots|setSlots|getBackTrace|dumpBackTrace|dumpDetailedBackTrace|dumpByteCodes|dumpClassSubtree|Class|Meta_Class)\b|\.\s*methods\b/
   },
   {
-    label: "Dynamic method dispatch (perform/tryPerform/superPerform)",
-    pattern: /\b(perform|performList|performMsg|tryPerform|objectPerform|performWithEnvir|performKeyValuePairs|superPerform|superPerformList)\b/
+    label: "Dynamic method dispatch (perform/Message/MethodQuote/applyTo)",
+    pattern: /\b(perform|performList|performMsg|performArgs|tryPerform|objectPerform|performWithEnvir|performKeyValuePairs|superPerform|superPerformList|superPerformArgs|multiChannelPerform|functionPerformList|doListOp|applyTo|Message|MethodQuote)\b/
   },
   {
     label: "Function.newFrom",

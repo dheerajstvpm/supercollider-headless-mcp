@@ -1,12 +1,12 @@
 import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, chmodSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertSafeSclangCode, SecurityCapabilityFlags } from "../utils/sclangSecurity.js";
+import { assertSafeSclangCode, isUnsafeSclangAllowed, SecurityCapabilityFlags } from "../utils/sclangSecurity.js";
 
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
@@ -433,6 +433,317 @@ interface PendingEvaluation {
   timer: ReturnType<typeof setTimeout>;
 }
 
+export interface ManagedSessionDirs {
+  synthDefDir: string;
+  managedConfPath: string;
+  tempFallbackDir: string | null;
+}
+
+/**
+ * Prepare managed synthdef and sclang_conf.yaml paths, falling back to an
+ * unpredictable, user-private temporary directory if the home config dir is unwritable.
+ */
+export function prepareManagedSessionDirs(
+  mcpBaseDir: string = join(homedir(), ".supercollider-mcp"),
+  fallbackTmpBase: string = tmpdir()
+): ManagedSessionDirs {
+  const synthDefDir = join(mcpBaseDir, "synthdefs");
+  const managedConfPath = join(mcpBaseDir, "sclang_conf.yaml");
+  const defaultConf = "includePaths: []\nexcludePaths: []\nexcludeDefaultPaths: false\n";
+
+  try {
+    if (!existsSync(synthDefDir)) {
+      mkdirSync(synthDefDir, { recursive: true });
+    }
+    assertNotSymlink(managedConfPath);
+    if (!existsSync(managedConfPath)) {
+      writeFileSync(managedConfPath, defaultConf, { encoding: "utf-8", mode: 0o600 });
+    }
+    return { synthDefDir, managedConfPath, tempFallbackDir: null };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES" && code !== "EROFS" && code !== "ENOTDIR") {
+      throw err;
+    }
+    const fallbackConfDir = mkdtempSync(join(fallbackTmpBase, "supercollider-mcp-"));
+    try {
+      chmodSync(fallbackConfDir, 0o700);
+    } catch {
+      // ignore on filesystems without POSIX mode support
+    }
+    const fallbackSynthDefDir = join(fallbackConfDir, "synthdefs");
+    mkdirSync(fallbackSynthDefDir, { recursive: true });
+    const fallbackConfPath = join(fallbackConfDir, "sclang_conf.yaml");
+    writeFileSync(fallbackConfPath, defaultConf, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+    return {
+      synthDefDir: fallbackSynthDefDir,
+      managedConfPath: fallbackConfPath,
+      tempFallbackDir: fallbackConfDir
+    };
+  }
+}
+
+export interface BuildRenderScriptParams {
+  sclangOutPath: string;
+  sclangOscPath: string;
+  sampleRate: number;
+  headerFormat: AudioHeaderFormat;
+  sampleFormat: AudioSampleFormat;
+  channels: number;
+  duration: number;
+  renderMode: RenderMode;
+  escapedCode: string;
+  memSize: number;
+  numWireBufs: number;
+  enforceSafeScore: boolean;
+}
+
+/** Build the NRT/realtime audio export script with runtime OSC allowlist validation. */
+export function buildRenderScript(params: BuildRenderScriptParams): string {
+  const {
+    sclangOutPath,
+    sclangOscPath,
+    sampleRate,
+    headerFormat,
+    sampleFormat,
+    channels,
+    duration,
+    renderMode,
+    escapedCode,
+    memSize,
+    numWireBufs,
+    enforceSafeScore
+  } = params;
+
+  return `
+var filePath = "${sclangOutPath}";
+var oscPath = "${sclangOscPath}";
+var sampleRate = ${sampleRate};
+var headerFormat = "${headerFormat}";
+var sampleFormat = "${sampleFormat}";
+var channels = ${channels};
+var dur = ${duration};
+var renderMode = "${renderMode}";
+var enforceSafeScore = ${enforceSafeScore ? "true" : "false"};
+var allowedScoreCmds = IdentitySet[
+  \\g_new, \\g_head, \\g_tail, \\g_freeAll, \\g_deepFree, \\g_dumpTree,
+  \\n_free, \\n_run, \\n_set, \\n_setn, \\n_fill, \\n_map, \\n_mapn, \\n_mapa, \\n_mapan, \\n_before, \\n_after, \\n_order,
+  \\s_new, \\d_recv, \\d_free, \\d_freeAll,
+  \\b_alloc, \\b_free, \\b_zero, \\b_set, \\b_setn, \\b_fill, \\b_gen,
+  \\c_set, \\c_setn, \\c_fill, \\p_new
+];
+var validateScoreMsgs = { |scoreArray|
+  if (enforceSafeScore) {
+    if (scoreArray.isKindOf(SequenceableCollection).not) {
+      Error("Security policy blocked NRT Score: invalid score array").throw;
+    };
+    scoreArray.do { |bundle|
+      if (bundle.isKindOf(SequenceableCollection).not or: { bundle.size < 2 }) {
+        Error("Security policy blocked NRT Score: malformed OSC bundle").throw;
+      };
+      (1 .. (bundle.size - 1)).do { |idx|
+        var msg = bundle[idx];
+        var cmd;
+        if (msg.isKindOf(SequenceableCollection).not or: { msg.isEmpty }) {
+          Error("Security policy blocked NRT Score: malformed OSC message").throw;
+        };
+        if (msg[0].isKindOf(String).not and: { msg[0].isKindOf(Symbol).not }) {
+          Error("Security policy blocked NRT Score: invalid OSC command type").throw;
+        };
+        cmd = msg[0].asString;
+        if (cmd.beginsWith("/")) { cmd = cmd.drop(1); };
+        if (allowedScoreCmds.includes(cmd.asSymbol).not) {
+          Error("Security policy blocked NRT Score OSC command: " ++ msg[0].asString).throw;
+        };
+      };
+    };
+  };
+};
+var cond = Condition.new;
+var nrtDone = false;
+var usedMode = "realtime";
+var userFn, userResult = nil;
+var exportError = nil;
+
+s.waitForBoot({
+  s.sync;
+  userFn = "${escapedCode}".compile;
+  if (userFn.isNil) {
+    exportError = "Syntax error in export code";
+    cond.unhang;
+  } {
+    if (renderMode != "realtime") {
+      try {
+        var peekCode = "${escapedCode}";
+        var hasDynamicRt = peekCode.contains("Tdef(")
+          or: { peekCode.contains("Ndef(") }
+          or: { peekCode.contains("Routine(") }
+          or: { peekCode.contains("Task(") }
+          or: { peekCode.contains("SoundIn.") }
+          or: { peekCode.contains(".play(") }
+          or: { peekCode.contains("Synth(") };
+
+        if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
+          userResult = userFn.value;
+          if (userResult.isKindOf(Score)) {
+            var nrtCond = Condition.new;
+            var nrtOpts = ServerOptions.new
+              .numOutputBusChannels_(channels)
+              .sampleRate_(sampleRate)
+              .memSize_(${memSize})
+              .numWireBufs_(${numWireBufs});
+            validateScoreMsgs.value(userResult.score);
+            Score.recordNRT(
+              userResult.score,
+              oscPath,
+              filePath,
+              sampleRate: sampleRate,
+              headerFormat: headerFormat,
+              sampleFormat: sampleFormat,
+              options: nrtOpts,
+              duration: dur,
+              action: { nrtCond.unhang; }
+            );
+            nrtCond.hang;
+            if (File.exists(oscPath)) { File.delete(oscPath); };
+            if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
+              nrtDone = true;
+              usedMode = "nrt";
+              "NRT_RENDER_SUCCESS".postln;
+            };
+          };
+        } {
+          if ((renderMode == "nrt") or: { hasDynamicRt.not }) {
+            var newPlaying, targetPat = nil;
+            Pdef.all.do(_.stop);
+            s.sync;
+            userResult = userFn.value;
+            s.sync;
+            newPlaying = Pdef.all.select(_.isPlaying);
+            if (newPlaying.notEmpty) {
+              var pats = newPlaying.values.asArray;
+              newPlaying.do(_.stop);
+              targetPat = if (pats.size == 1) { pats[0] } { Ppar(pats) };
+            } {
+              if (userResult.isKindOf(Pattern)) {
+                targetPat = userResult;
+              };
+            };
+
+            if (targetPat.notNil) {
+              var nrtCond = Condition.new;
+              var proto = Event.default.copy.put(\\tempo, TempoClock.default.tempo);
+              var patScore = targetPat.asScore(dur, 0.02, proto);
+              var msgs = Array.new;
+              var nrtOpts = ServerOptions.new
+                .numOutputBusChannels_(channels)
+                .sampleRate_(sampleRate)
+                .memSize_(${memSize})
+                .numWireBufs_(${numWireBufs});
+
+              validateScoreMsgs.value(patScore.score);
+              msgs = msgs.add([0.0, [\\g_new, 1, 0, 0]]);
+              SynthDescLib.global.synthDescs.do { |desc|
+                if (desc.def.notNil) {
+                  msgs = msgs.add([0.0, [\\d_recv, desc.def.asBytes]]);
+                };
+              };
+              s.cachedBuffersDo { |buf|
+                if (buf.path.notNil) {
+                  msgs = msgs.add([0.0, [\\b_allocRead, buf.bufnum, buf.path]]);
+                };
+              };
+              if (~mcpLimiterEnabled == true) {
+                msgs = msgs.add([0.01, [\\s_new, \\mcpLimiter, 1000, 1, 0, \\out, 0, \\inBus, 0, \\threshold, ~mcpLimiterThreshold ? 0.95]]);
+              };
+              patScore.score.do { |ev|
+                if (ev[1] != [\\c_set, 0, 0]) {
+                  msgs = msgs.add(ev);
+                };
+              };
+              msgs = msgs.sort({ |a, b| a[0] <= b[0] });
+              msgs = msgs.add([dur + 0.02, [\\c_set, 0, 0]]);
+
+              Score.recordNRT(
+                msgs,
+                oscPath,
+                filePath,
+                sampleRate: sampleRate,
+                headerFormat: headerFormat,
+                sampleFormat: sampleFormat,
+                options: nrtOpts,
+                duration: dur,
+                action: { nrtCond.unhang; }
+              );
+              nrtCond.hang;
+              if (File.exists(oscPath)) { File.delete(oscPath); };
+              if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
+                nrtDone = true;
+                usedMode = "nrt";
+                "NRT_PATTERN_RENDER_SUCCESS".postln;
+              };
+            };
+          };
+        };
+      } { |e|
+        var errMsg = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+        ("NRT_FAILED: " ++ errMsg).postln;
+        if ((renderMode == "nrt") or: { errMsg.contains("Security policy blocked") }) {
+          exportError = errMsg;
+        };
+      };
+    };
+
+    if (nrtDone.not and: { exportError.isNil }) {
+      if (renderMode == "nrt") {
+        exportError = "NRT mode requested, but code did not produce a Score or Pattern/Pdef.";
+      } {
+        "FALLBACK_TO_SERVER_RECORDING".postln;
+        Pdef.all.do(_.stop);
+        Tdef.all.do(_.stop);
+        s.defaultGroup.freeAll;
+        s.sync;
+
+        s.recHeaderFormat = headerFormat;
+        s.recSampleFormat = sampleFormat;
+        s.prepareForRecord(filePath, channels);
+        s.sync;
+        s.record(numChannels: channels);
+        s.sync;
+
+        try {
+          userFn.value;
+          s.sync;
+        } { |e|
+          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+        };
+
+        dur.wait;
+        s.stopRecording;
+        Pdef.all.do(_.stop);
+        Tdef.all.do(_.stop);
+        s.defaultGroup.freeAll;
+        0.5.wait;
+        s.sync;
+        usedMode = "realtime";
+        "SERVER_RECORDING_COMPLETE".postln;
+      };
+    };
+
+    if (File.exists(filePath)) {
+      ("EXPORT_VERIFIED: " ++ filePath ++ " (" ++ File.fileSize(filePath) ++ " bytes)").postln;
+    } {
+      "EXPORT_FAILED: file not created".postln;
+    };
+    cond.unhang;
+  };
+});
+cond.hang;
+if (exportError.notNil) { Error(exportError).throw; };
+usedMode;
+`;
+}
+
 export class SCSession extends EventEmitter {
   private sclang: ChildProcess | null = null;
   private runtime: RuntimeInfo;
@@ -446,6 +757,7 @@ export class SCSession extends EventEmitter {
   private evalCount = 0;
   private logBuffer: LogEntry[] = [];
   private nextLogId = 1;
+  private tempFallbackDir: string | null = null;
 
   constructor(runtime: RuntimeInfo, options: Partial<SessionOptions> = {}) {
     super();
@@ -520,32 +832,10 @@ export class SCSession extends EventEmitter {
       );
     }
 
-    const mcpBaseDir = join(homedir(), ".supercollider-mcp");
-    const synthDefDir = join(mcpBaseDir, "synthdefs");
-    let managedConfPath = join(mcpBaseDir, "sclang_conf.yaml");
-
-    if (!existsSync(synthDefDir)) {
-      mkdirSync(synthDefDir, { recursive: true });
-    }
-    assertNotSymlink(managedConfPath);
-    if (!existsSync(managedConfPath)) {
-      const defaultConf = "includePaths: []\nexcludePaths: []\nexcludeDefaultPaths: false\n";
-      try {
-        writeFileSync(managedConfPath, defaultConf, "utf-8");
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EPERM" && code !== "EACCES" && code !== "EROFS") {
-          throw err;
-        }
-        const fallbackConfDir = join(tmpdir(), "supercollider-mcp");
-        mkdirSync(fallbackConfDir, { recursive: true });
-        managedConfPath = join(fallbackConfDir, "sclang_conf.yaml");
-        assertNotSymlink(managedConfPath);
-        if (!existsSync(managedConfPath)) {
-          writeFileSync(managedConfPath, defaultConf, "utf-8");
-        }
-      }
-    }
+    const prepared = prepareManagedSessionDirs();
+    const synthDefDir = prepared.synthDefDir;
+    const managedConfPath = prepared.managedConfPath;
+    this.tempFallbackDir = prepared.tempFallbackDir;
 
     return new Promise((resolve, reject) => {
       const args = ["-i", "mcp", "-l", managedConfPath];
@@ -729,10 +1019,22 @@ export class SCSession extends EventEmitter {
     }
   }
 
+  private cleanupTempFallbackDir(): void {
+    if (this.tempFallbackDir) {
+      try {
+        rmSync(this.tempFallbackDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+      this.tempFallbackDir = null;
+    }
+  }
+
   private handleExit(code: number | null): void {
     this.sclang = null;
     this.booted = false;
     this.activeMarker = null;
+    this.cleanupTempFallbackDir();
     this.emit("exit", code);
 
     for (const [, pending] of this.pendingEvaluations) {
@@ -950,195 +1252,20 @@ export class SCSession extends EventEmitter {
     const memSize = clampInt(this.options.memSize, 65536, 8192, 2097152);
     const numWireBufs = clampInt(this.options.numWireBufs, 512, 64, 4096);
 
-    const renderScript = `
-var filePath = "${sclangOutPath}";
-var oscPath = "${sclangOscPath}";
-var sampleRate = ${sampleRate};
-var headerFormat = "${headerFormat}";
-var sampleFormat = "${sampleFormat}";
-var channels = ${channels};
-var dur = ${duration};
-var renderMode = "${renderMode}";
-var cond = Condition.new;
-var nrtDone = false;
-var usedMode = "realtime";
-var userFn, userResult = nil;
-var exportError = nil;
-
-s.waitForBoot({
-  s.sync;
-  userFn = "${escapedCode}".compile;
-  if (userFn.isNil) {
-    exportError = "Syntax error in export code";
-    cond.unhang;
-  } {
-    if (renderMode != "realtime") {
-      try {
-        var peekCode = "${escapedCode}";
-        var hasDynamicRt = peekCode.contains("Tdef(")
-          or: { peekCode.contains("Ndef(") }
-          or: { peekCode.contains("Routine(") }
-          or: { peekCode.contains("Task(") }
-          or: { peekCode.contains("SoundIn.") }
-          or: { peekCode.contains(".play(") }
-          or: { peekCode.contains("Synth(") };
-
-        if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
-          userResult = userFn.value;
-          if (userResult.isKindOf(Score)) {
-            var nrtCond = Condition.new;
-            var nrtOpts = ServerOptions.new
-              .numOutputBusChannels_(channels)
-              .sampleRate_(sampleRate)
-              .memSize_(${memSize})
-              .numWireBufs_(${numWireBufs});
-            Score.recordNRT(
-              userResult.score,
-              oscPath,
-              filePath,
-              sampleRate: sampleRate,
-              headerFormat: headerFormat,
-              sampleFormat: sampleFormat,
-              options: nrtOpts,
-              duration: dur,
-              action: { nrtCond.unhang; }
-            );
-            nrtCond.hang;
-            if (File.exists(oscPath)) { File.delete(oscPath); };
-            if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
-              nrtDone = true;
-              usedMode = "nrt";
-              "NRT_RENDER_SUCCESS".postln;
-            };
-          };
-        } {
-          if ((renderMode == "nrt") or: { hasDynamicRt.not }) {
-            var newPlaying, targetPat = nil;
-            Pdef.all.do(_.stop);
-            s.sync;
-            userResult = userFn.value;
-            s.sync;
-            newPlaying = Pdef.all.select(_.isPlaying);
-            if (newPlaying.notEmpty) {
-              var pats = newPlaying.values.asArray;
-              newPlaying.do(_.stop);
-              targetPat = if (pats.size == 1) { pats[0] } { Ppar(pats) };
-            } {
-              if (userResult.isKindOf(Pattern)) {
-                targetPat = userResult;
-              };
-            };
-
-            if (targetPat.notNil) {
-              var nrtCond = Condition.new;
-              var proto = Event.default.copy.put(\\tempo, TempoClock.default.tempo);
-              var patScore = targetPat.asScore(dur, 0.02, proto);
-              var msgs = Array.new;
-              var nrtOpts = ServerOptions.new
-                .numOutputBusChannels_(channels)
-                .sampleRate_(sampleRate)
-                .memSize_(${memSize})
-                .numWireBufs_(${numWireBufs});
-
-              msgs = msgs.add([0.0, [\\g_new, 1, 0, 0]]);
-              SynthDescLib.global.synthDescs.do { |desc|
-                if (desc.def.notNil) {
-                  msgs = msgs.add([0.0, [\\d_recv, desc.def.asBytes]]);
-                };
-              };
-              s.cachedBuffersDo { |buf|
-                if (buf.path.notNil) {
-                  msgs = msgs.add([0.0, [\\b_allocRead, buf.bufnum, buf.path]]);
-                };
-              };
-              if (~mcpLimiterEnabled == true) {
-                msgs = msgs.add([0.01, [\\s_new, \\mcpLimiter, 1000, 1, 0, \\out, 0, \\inBus, 0, \\threshold, ~mcpLimiterThreshold ? 0.95]]);
-              };
-              patScore.score.do { |ev|
-                if (ev[1] != [\\c_set, 0, 0]) {
-                  msgs = msgs.add(ev);
-                };
-              };
-              msgs = msgs.sort({ |a, b| a[0] <= b[0] });
-              msgs = msgs.add([dur + 0.02, [\\c_set, 0, 0]]);
-
-              Score.recordNRT(
-                msgs,
-                oscPath,
-                filePath,
-                sampleRate: sampleRate,
-                headerFormat: headerFormat,
-                sampleFormat: sampleFormat,
-                options: nrtOpts,
-                duration: dur,
-                action: { nrtCond.unhang; }
-              );
-              nrtCond.hang;
-              if (File.exists(oscPath)) { File.delete(oscPath); };
-              if (File.exists(filePath) and: { File.fileSize(filePath) > 44 }) {
-                nrtDone = true;
-                usedMode = "nrt";
-                "NRT_PATTERN_RENDER_SUCCESS".postln;
-              };
-            };
-          };
-        };
-      } { |e|
-        ("NRT_FAILED: " ++ e.errorString).postln;
-        if (renderMode == "nrt") {
-          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
-        };
-      };
-    };
-
-    if (nrtDone.not and: { exportError.isNil }) {
-      if (renderMode == "nrt") {
-        exportError = "NRT mode requested, but code did not produce a Score or Pattern/Pdef.";
-      } {
-        "FALLBACK_TO_SERVER_RECORDING".postln;
-        Pdef.all.do(_.stop);
-        Tdef.all.do(_.stop);
-        s.defaultGroup.freeAll;
-        s.sync;
-
-        s.recHeaderFormat = headerFormat;
-        s.recSampleFormat = sampleFormat;
-        s.prepareForRecord(filePath, channels);
-        s.sync;
-        s.record(numChannels: channels);
-        s.sync;
-
-        try {
-          userFn.value;
-          s.sync;
-        } { |e|
-          exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
-        };
-
-        dur.wait;
-        s.stopRecording;
-        Pdef.all.do(_.stop);
-        Tdef.all.do(_.stop);
-        s.defaultGroup.freeAll;
-        0.5.wait;
-        s.sync;
-        usedMode = "realtime";
-        "SERVER_RECORDING_COMPLETE".postln;
-      };
-    };
-
-    if (File.exists(filePath)) {
-      ("EXPORT_VERIFIED: " ++ filePath ++ " (" ++ File.fileSize(filePath) ++ " bytes)").postln;
-    } {
-      "EXPORT_FAILED: file not created".postln;
-    };
-    cond.unhang;
-  };
-});
-cond.hang;
-if (exportError.notNil) { Error(exportError).throw; };
-usedMode;
-`;
+    const renderScript = buildRenderScript({
+      sclangOutPath,
+      sclangOscPath,
+      sampleRate,
+      headerFormat,
+      sampleFormat,
+      channels,
+      duration,
+      renderMode,
+      escapedCode,
+      memSize,
+      numWireBufs,
+      enforceSafeScore: !isUnsafeSclangAllowed()
+    });
 
     const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
     let result: EvaluationResult;
@@ -1224,6 +1351,7 @@ usedMode;
       this.sclang = null;
       this.booted = false;
     }
+    this.cleanupTempFallbackDir();
   }
 }
 

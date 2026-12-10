@@ -33,7 +33,13 @@ import {
 } from "../dist/runtime/provisioner.js";
 import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
 import { manageExtensions } from "../dist/tools/extensions.js";
-import { SCSession, buildSafeChildEnv, buildEvalWrapper } from "../dist/engine/scSession.js";
+import {
+  SCSession,
+  buildSafeChildEnv,
+  buildEvalWrapper,
+  buildRenderScript,
+  prepareManagedSessionDirs
+} from "../dist/engine/scSession.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
 import { spawn } from "node:child_process";
 
@@ -293,7 +299,37 @@ describe("sclangSecurity", () => {
       `"whoami".superPerform(\\unixCmd);`,
       `"whoami".superPerformList(\\unixCmd, []);`,
       `currentEnvironment[\\mcpSetLimiter].value(false, 1.0);`,
-      `Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`
+      `Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`,
+      `Message("whoami", ("unix" ++ "Cmd").asSymbol).value;`,
+      `MethodQuote(("unix" ++ "Cmd").asSymbol).value("whoami");`,
+      `("unix" ++ "Cmd").asSymbol.applyTo("whoami");`,
+      `"whoami".performArgs(("unix" ++ "Cmd").asSymbol);`,
+      `"whoami".superPerformArgs(("unix" ++ "Cmd").asSymbol);`,
+      `multiChannelPerform("whoami", ("unix" ++ "Cmd").asSymbol);`,
+      `{}.functionPerformList(\\value, []);`,
+      `"whoami".prUnixCmd;`,
+      `Platform.clearMetadata("foo");`,
+      `Platform.killProcessByID(1234);`,
+      `"/tmp/evil".mkdir;`,
+      `"/*".pathMatch;`,
+      `"~/.ssh".realPath;`,
+      `"foo".absolutePath;`,
+      `obj.writeTextArchive("/tmp/a");`,
+      `Object.readTextArchive("/tmp/evil.scd");`,
+      `obj.writeBinaryArchive("/tmp/a");`,
+      `Object.readBinaryArchive("/tmp/a");`,
+      `"Vowel".include;`,
+      `"Vowel".exclude;`,
+      `1.class.nextclass;`,
+      `thisMethod.ownerClass;`,
+      `"a".class.methods;`,
+      `1.instVarAt(0);`,
+      `1.slotPut(0, 0);`,
+      `1.getBackTrace;`,
+      `("mcp" ++ "Limiter").asSymbol.envirGet;`,
+      `("mcp" ++ "Ready").asSymbol.envirPut(false);`,
+      `1.prHalt;`,
+      `1.crash;`
     ];
 
     for (const snippet of bypassSnippets) {
@@ -319,7 +355,7 @@ describe("sclangSecurity", () => {
 
     const safeSnippets = [
       `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
       `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
       `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
       `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
@@ -557,6 +593,29 @@ describe("provisioner security", () => {
       /Checksum verification required/
     );
 
+    // Fails closed by default when no checksum asset or expectedSha256 is present
+    await assert.rejects(
+      () => verifyArchiveIntegrity([], "SuperCollider.zip", payload),
+      /Checksum verification required/
+    );
+
+    // Explicit opt-out allows unverified HTTPS download unless host env enforces verification
+    const unverified = await verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false });
+    assert.equal(unverified.checksumVerified, false);
+    assert.match(unverified.integrityWarning ?? "", /without independent digest verification/);
+
+    const prevReq = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
+    process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = "true";
+    try {
+      await assert.rejects(
+        () => verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false }),
+        /Checksum verification required/
+      );
+    } finally {
+      if (prevReq === undefined) delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
+      else process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = prevReq;
+    }
+
     const origFetch = globalThis.fetch;
     try {
       globalThis.fetch = async () => new Response(`${expectedHex}  sc3-plugins.zip\n`, { status: 200 });
@@ -665,6 +724,51 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       assert.equal((session as unknown as { sclang: unknown }).sclang, null);
     } finally {
       rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("enforces NRT Score OSC command allowlist and fails closed on auto mode", () => {
+    const script = buildRenderScript({
+      sclangOutPath: "/tmp/out.wav",
+      sclangOscPath: "/tmp/nrt.osc",
+      sampleRate: 48000,
+      headerFormat: "wav",
+      sampleFormat: "int24",
+      channels: 2,
+      duration: 5,
+      renderMode: "auto",
+      escapedCode: "Score([[0.0, [\\\\s_new, \\\\kick, 1000]]]);",
+      memSize: 65536,
+      numWireBufs: 512,
+      enforceSafeScore: true
+    });
+
+    assert.ok(script.includes("var enforceSafeScore = true;"));
+    assert.ok(script.includes("validateScoreMsgs.value(userResult.score);"));
+    assert.ok(script.includes("validateScoreMsgs.value(patScore.score);"));
+    assert.ok(script.includes('errMsg.contains("Security policy blocked")'));
+    assert.ok(!script.includes("allowedScoreCmds = IdentitySet[\n  \\b_write"));
+  });
+
+  it("uses an unpredictable private temporary directory when home config path is unwritable", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-fallback-"));
+    try {
+      const blockingFile = join(tempRoot, "not-a-dir");
+      writeFileSync(blockingFile, "x", "utf-8");
+      const fallbackParent = join(tempRoot, "tmp");
+      mkdirSync(fallbackParent, { recursive: true });
+
+      const first = prepareManagedSessionDirs(blockingFile, fallbackParent);
+      const second = prepareManagedSessionDirs(blockingFile, fallbackParent);
+
+      assert.ok(first.tempFallbackDir);
+      assert.ok(second.tempFallbackDir);
+      assert.notEqual(first.tempFallbackDir, second.tempFallbackDir);
+      assert.notEqual(first.tempFallbackDir, join(fallbackParent, "supercollider-mcp"));
+      assert.equal(existsSync(first.managedConfPath), true);
+      assert.equal(existsSync(first.synthDefDir), true);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });

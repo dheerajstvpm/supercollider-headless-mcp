@@ -244,12 +244,18 @@ export async function verifyArchiveIntegrity(
   });
 
   const requireChecksumEnv = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"]?.trim().toLowerCase();
-  const requireChecksum = options.requireChecksum === true || requireChecksumEnv === "1" || requireChecksumEnv === "true";
+  const envEnforcesChecksum = requireChecksumEnv === "1" || requireChecksumEnv === "true";
+  const envAllowsUnverified = requireChecksumEnv === "0" || requireChecksumEnv === "false";
+  const requireChecksum = envEnforcesChecksum
+    ? true
+    : options.requireChecksum !== undefined
+      ? options.requireChecksum
+      : !envAllowsUnverified;
 
   if (!checksumAsset?.browser_download_url) {
     if (requireChecksum) {
       throw new Error(
-        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured.`
+        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured. Provide expectedSha256, install SuperCollider locally, or pass requireChecksum: false / set SUPERCOLLIDER_REQUIRE_CHECKSUM=false to permit unverified HTTPS download.`
       );
     }
     return {
