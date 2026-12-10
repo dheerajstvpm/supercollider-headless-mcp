@@ -18,7 +18,7 @@ That's it. The server automatically:
 2. Extracts it to `~/.supercollider-mcp/runtime/` (no admin rights needed)
 3. Prunes IDE/GUI bloat, keeping only `sclang`, `scsynth`, `SCClassLibrary`, `plugins`, and runtime libraries
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
-5. Exposes **22 MCP tools + 7 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, interactive SuperCollider learning, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows**
+5. Exposes **23 MCP tools + 7 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, interactive SuperCollider learning, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows** — with **automatic engine startup** on your first music prompt and explicit **`shutdown_engine`** cleanup
 
 ## 📦 Supported MCP Clients
 
@@ -72,8 +72,8 @@ That's it. The server automatically:
 
 ## 🛠 Available Tools
 
-### 1. `setup_engine`
-Provision SuperCollider runtime, boot `scsynth` (or multicore `supernova`), load SynthDef library, and configure I/O, memory, limiter, and capability opt-ins.
+### 1. `setup_engine` *(Optional — Auto-Starts by Default)*
+The engine automatically provisions and boots with defaults on your first music/synthesis prompt (`play_code`, `create_scd_file`, `play_scd_file`, `inspect_sc_class`, etc.). Call `setup_engine` when you want to customize I/O channels, sample rate, audio device, `supernova`, memory, limiter, or capability opt-ins, or force a runtime reprovision.
 
 ```typescript
 await mcp.callTool("setup_engine", {
@@ -151,6 +151,15 @@ Immediately silence all sound (`CmdPeriod.run`) while keeping `scsynth` booted.
 
 ```typescript
 await mcp.callTool("stop_all", {});
+```
+
+---
+
+### `shutdown_engine`
+Shut down the headless SuperCollider engine (`sclang` and `scsynth`/`supernova`) completely, releasing audio devices and memory. It will automatically restart on the next music/synthesis prompt or `setup_engine` call.
+
+```typescript
+await mcp.callTool("shutdown_engine", {});
 ```
 
 ---
@@ -380,15 +389,11 @@ await mcp.callTool("learn_supercollider", { goal: "acid bass" });
 
 In MCP clients that map server prompts to slash commands (e.g., Claude Code, VS Code Copilot, Cursor), these appear directly in your `/` menu:
 
-### `setup_and_status` ⭐ NEW
-Initialize/boot the headless SuperCollider engine (`setup_engine`) and immediately check server status (`get_status`).
+### `status`
+Check SuperCollider engine status (`get_status`) without booting if stopped.
 
 ```typescript
-await mcp.getPrompt("setup_and_status", {
-  device: "default",          // Optional audio output device
-  sampleRate: "48000",        // Optional sample rate
-  forceReprovision: "false"   // Optional: "true" to re-download runtime
-});
+await mcp.getPrompt("status", {});
 ```
 
 ### `add_skill` ⭐ NEW

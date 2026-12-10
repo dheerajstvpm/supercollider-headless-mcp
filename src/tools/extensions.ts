@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import {
-  getGlobalSession,
+  ensureGlobalSession,
   getOrCreateSession,
   toSclangPath
 } from "../engine/scSession.js";
@@ -41,14 +41,6 @@ const MANAGE_EXTENSIONS_SCHEMA = z.object({
   recompile: z.boolean().optional().default(true).describe("Restart sclang/scsynth after modifying extensions so new classes & UGens take effect")
 });
 
-function ensureSessionRunning() {
-  const session = getGlobalSession();
-  if (!session || !session.isRunning()) {
-    throw new Error("SuperCollider engine not running. Call setup_engine first.");
-  }
-  return session;
-}
-
 function findSc3PluginsAsset(
   assets: Array<{ name: string; browser_download_url: string }>,
   plt: string,
@@ -81,13 +73,13 @@ function findSc3PluginsAsset(
 
 async function restartSessionIfNeeded(recompile: boolean) {
   if (!recompile) return false;
-  const session = ensureSessionRunning();
+  const session = await ensureGlobalSession();
   await getOrCreateSession(session.getRuntime(), session.getOptions(), true);
   return true;
 }
 
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
-  const session = ensureSessionRunning();
+  const session = await ensureGlobalSession();
 
   if (args.action === "list") {
     const res = await session.evaluate(`

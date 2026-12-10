@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, basename } from "node:path";
-import { SCSession, getGlobalSession, escapeSclangString } from "../engine/scSession.js";
+import { ensureGlobalSession, getGlobalSession, escapeSclangString } from "../engine/scSession.js";
 import { getHelpSourceDir } from "../runtime/provisioner.js";
 
 const INSPECT_SC_CLASS_SCHEMA = z.object({
@@ -11,14 +11,6 @@ const INSPECT_SC_CLASS_SCHEMA = z.object({
 const LOOKUP_SC_DOCS_SCHEMA = z.object({
   query: z.string().describe("Search query for documentation (e.g., 'SinOsc', 'PmonoArtic', 'Granular Synthesis', 'Ndef')")
 });
-
-async function ensureSession(): Promise<SCSession> {
-  const session = getGlobalSession();
-  if (!session || !session.isRunning()) {
-    throw new Error("SuperCollider engine not running. Call setup_engine first.");
-  }
-  return session;
-}
 
 /**
  * Convert SuperCollider .schelp markup into clean, readable Markdown.
@@ -101,7 +93,7 @@ export async function inspectScClass(args: z.infer<typeof INSPECT_SC_CLASS_SCHEM
       `Invalid SuperCollider class name '${className}'. Expected an identifier starting with an uppercase letter (A-Z, a-z, 0-9, _).`
     );
   }
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
   const escapedClassName = escapeSclangString(className);
 
   const code = `
@@ -299,7 +291,7 @@ export async function lookupScDocs(args: z.infer<typeof LOOKUP_SC_DOCS_SCHEMA>) 
 
   // If HelpSource wasn't found via filesystem heuristics, ask running sclang for SCDoc.helpSourceDir
   if (!existsSync(helpSourceDir)) {
-    const activeSession = await ensureSession();
+    const activeSession = await ensureGlobalSession();
     const dirRes = await activeSession.evaluate("SCDoc.helpSourceDir");
     if (!dirRes.error && typeof dirRes.returnValue === "string" && existsSync(dirRes.returnValue)) {
       helpSourceDir = dirRes.returnValue;

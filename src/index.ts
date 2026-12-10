@@ -11,13 +11,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { provisionRuntime, RuntimeInfo } from "./runtime/provisioner.js";
+import { provisionRuntime } from "./runtime/provisioner.js";
 import {
+  ensureGlobalSession,
+  getGlobalSession,
   getOrCreateSession,
-  shutdownGlobalSession,
-  SCSession,
-  ServerStatus,
-  EvaluationResult
+  shutdownGlobalSession
 } from "./engine/scSession.js";
 import {
   createScdFile,
@@ -94,6 +93,8 @@ const PLAY_CODE_SCHEMA = z.object({
 
 const STOP_ALL_SCHEMA = z.object({});
 
+const SHUTDOWN_ENGINE_SCHEMA = z.object({});
+
 const LIST_AND_SET_AUDIO_DEVICE_SCHEMA = z.object({
   setDevice: z.string().max(256).optional(),
   setOutDevice: z.string().max(256).optional(),
@@ -139,6 +140,12 @@ SuperCollider Headless MCP Server — File-First Music Workflow
 
 This server gives you a managed headless SuperCollider engine (sclang + scsynth) with a built-in SynthDef library.
 All tools operate on .scd files in the user's workspace — persistent, Git-trackable compositions.
+
+=== LIFECYCLE (AUTO-START + EXPLICIT SHUTDOWN) ===
+
+- AUTO-START: You do NOT need to call setup_engine before making music — the engine automatically provisions and boots sclang + scsynth with defaults on the first music, synthesis, or introspection tool call (inspect_sc_class, create_scd_file, play_scd_file, play_code, export_scd_to_wav, etc.).
+- CUSTOMIZE: Call setup_engine only if you need non-default sampleRate, channels, audio device, Supernova, limiter settings, or security opt-ins (allowOSC/allowQuarks/allowHID).
+- SILENCE vs SHUTDOWN: Call stop_all to silence sound while keeping the engine warm; call shutdown_engine when the user wants to stop/turn off SuperCollider completely and release audio devices and memory.
 
 === DOCUMENTATION & INTROSPECTION WORKFLOW (use BEFORE writing code) ===
 
@@ -215,8 +222,6 @@ const PKG_VERSION: string = (() => {
 
 class SuperColliderMCPServer {
   private server: Server;
-  private runtime: RuntimeInfo | null = null;
-  private session: SCSession | null = null;
 
   constructor() {
     this.server = new Server(
@@ -241,7 +246,7 @@ class SuperColliderMCPServer {
       tools: [
         {
           name: "setup_engine",
-          description: "Provision headless SuperCollider runtime (downloads if missing), boot scsynth or supernova, and load SynthDef library. Supports multichannel I/O, custom memory/buffers, separate input/output devices, optional limiter, and scoped security opt-ins.",
+          description: "Optional explicit setup: provision headless SuperCollider runtime, boot scsynth or supernova, and configure custom channels, memory, audio devices, limiter, or security opt-ins. Note: the engine auto-starts with defaults on the first music/synthesis tool call.",
           inputSchema: {
             type: "object",
             properties: {
@@ -285,6 +290,14 @@ class SuperColliderMCPServer {
         {
           name: "stop_all",
           description: "Immediately silence all sound (CmdPeriod.run) while keeping scsynth booted and session alive.",
+          inputSchema: {
+            type: "object",
+            properties: {}
+          }
+        },
+        {
+          name: "shutdown_engine",
+          description: "Shut down the headless SuperCollider engine (sclang and scsynth/supernova), silencing all sound and releasing audio devices and memory. The engine automatically restarts on the next music/synthesis prompt or setup_engine call.",
           inputSchema: {
             type: "object",
             properties: {}
@@ -360,6 +373,8 @@ class SuperColliderMCPServer {
             return await this.handlePlayCode(PLAY_CODE_SCHEMA.parse(args));
           case "stop_all":
             return await this.handleStopAll(STOP_ALL_SCHEMA.parse(args));
+          case "shutdown_engine":
+            return await this.handleShutdownEngine(SHUTDOWN_ENGINE_SCHEMA.parse(args));
           case "list_and_set_audio_device":
             return await this.handleListAndSetAudioDevice(LIST_AND_SET_AUDIO_DEVICE_SCHEMA.parse(args));
           case "export_wav":
@@ -449,13 +464,9 @@ class SuperColliderMCPServer {
           ]
         },
         {
-          name: "setup_and_status",
-          description: "Provision/boot the headless SuperCollider engine and report detailed server status",
-          arguments: [
-            { name: "device", description: "Audio output device name or index (optional)", required: false },
-            { name: "sampleRate", description: "Sample rate in Hz, e.g. 48000 (optional)", required: false },
-            { name: "forceReprovision", description: "Set to 'true' to force re-downloading SuperCollider runtime (optional)", required: false }
-          ]
+          name: "status",
+          description: "Check the headless SuperCollider engine status (without booting if stopped)",
+          arguments: []
         },
         {
           name: "add_skill",
@@ -494,8 +505,8 @@ class SuperColliderMCPServer {
           return this.getDesignSynthPrompt(args);
         case "create_song_project":
           return this.getCreateSongProjectPrompt(args);
-        case "setup_and_status":
-          return this.getSetupAndStatusPrompt(args);
+        case "status":
+          return this.getStatusPrompt();
         case "add_skill":
           return this.getAddSkillPrompt(args);
         case "learn_supercollider":
@@ -569,7 +580,7 @@ Pdef(\\lead, Pbind(
 Pdef(\\all, Ppar([Pdef(\\bass), Pdef(\\lead)])).play;
 \`\`\`
 
-Generate complete, working SuperCollider code for this composition.`,
+Generate complete, working SuperCollider code for this composition. Verify UGen arguments with \`inspect_sc_class\` and save/play it with \`create_scd_file(..., autoPlay: true)\` — the SuperCollider engine starts automatically on the first tool call.`,
           }
         }
       ]
@@ -634,7 +645,7 @@ SynthDef(\\mySynth, { |out=0, freq=440, amp=0.5, gate=1,
 }).add;
 \`\`\`
 
-Generate a complete, well-commented SynthDef for the specified type with the requested features. Include example usage with Pbind.`,
+Generate a complete, well-commented SynthDef for the specified type with the requested features. Include example usage with Pbind. Verify UGen arguments with \`inspect_sc_class\` and save/play it with \`create_scd_file(..., autoPlay: true)\` — the SuperCollider engine starts automatically on the first tool call.`,
           }
         }
       ]
@@ -690,46 +701,26 @@ ${projectName}/
   ])).play;
 - Or use Pseq for section-based arrangement
 
-Generate all three files as separate create_scd_file calls. Start with 01_synths.scd.`,
+Generate all three files as separate create_scd_file calls. Start with 01_synths.scd. (The SuperCollider engine starts automatically when verifying classes or playing files.)`,
           }
         }
       ]
     };
   }
 
-  private getSetupAndStatusPrompt(args?: Record<string, string>): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
-    const device = args?.[ "device" ];
-    const sampleRate = args?.[ "sampleRate" ];
-    const forceReprovision = args?.[ "forceReprovision" ] === "true";
-
-    const setupParams: string[] = [];
-    if (forceReprovision) setupParams.push("forceReprovision: true");
-    if (sampleRate) {
-      const parsed = Number(sampleRate);
-      if (!Number.isNaN(parsed) && parsed > 0) {
-        setupParams.push(`sampleRate: ${parsed}`);
-      }
-    }
-    if (device) setupParams.push(`device: ${JSON.stringify(device)}`);
-
-    const paramsHint = setupParams.length > 0 ? ` with { ${setupParams.join(", ")} }` : "";
-
+  private getStatusPrompt(): { messages: Array<{ role: string; content: { type: string; text: string } }> } {
     return {
       messages: [
         {
           role: "user",
           content: {
             type: "text",
-            text: `Initialize the SuperCollider Headless MCP engine and verify its status:
+            text: `Check the SuperCollider Headless MCP engine status:
 
-1. Call \`setup_engine\`${paramsHint}.
-2. Call \`get_status\` immediately after to inspect the live server state.
-3. Summarize the results concisely for the user:
-   - SuperCollider version and runtime path (managed vs system/env)
-   - Boot state, CPU load, and active synth count
-   - Sample rate, block size, and active audio output device
-   - Loaded built-in SynthDefs
-4. If audio fails to boot or no device is selected, also call \`list_and_set_audio_device\` (with no arguments) to list available output devices and suggest next steps.`
+1. Call \`get_status\` (do not call \`setup_engine\` unless the user specifically asked to start or reconfigure the engine).
+2. Summarize the results concisely for the user:
+   - If stopped: report that the engine is currently stopped and will start automatically on the next music/synthesis prompt (or via \`setup_engine\` for custom settings).
+   - If running: report engine (\`scsynth\` vs \`supernova\`), boot state, CPU load, active synth count, sample rate, block size, active audio output/input devices, limiter state, and loaded SynthDefs.`
           }
         }
       ]
@@ -778,11 +769,10 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
 - Level: ${level}
 
 **Teaching Workflow:**
-1. Ensure the audio engine is running (\`setup_engine\` if not already booted).
-2. Call \`learn_supercollider\` with \`topic: "${topic}"\` to fetch the structured lesson, key concepts, official HelpSource guide paths, and runnable example.
-3. Explain the core mental model clearly in plain language (keep jargon approachable for a ${level} learner).
-4. Create and play the lesson's \`.scd\` file using \`create_scd_file(..., autoPlay: true)\` (and verify any extra UGens with \`inspect_sc_class\` / \`lookup_sc_docs\`).
-5. Give me 2-3 small, fun experiments to try next (e.g., tweaking a cutoff, ratio, scale, or tempo live via \`set_control\` or \`update_scd_file\`), and ask if I'm ready for the next experiment or next topic!`
+1. Call \`learn_supercollider\` with \`topic: "${topic}"\` to fetch the structured lesson, key concepts, official HelpSource guide paths, and runnable example.
+2. Explain the core mental model clearly in plain language (keep jargon approachable for a ${level} learner).
+3. Create and play the lesson's \`.scd\` file using \`create_scd_file(..., autoPlay: true)\` (the SuperCollider engine boots automatically on the first playback or \`inspect_sc_class\` / \`lookup_sc_docs\` call).
+4. Give me 2-3 small, fun experiments to try next (e.g., tweaking a cutoff, ratio, scale, or tempo live via \`set_control\` or \`update_scd_file\`), and ask if I'm ready for the next experiment or next topic!`
           }
         }
       ]
@@ -823,12 +813,12 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       allowHID: args.allowHID
     });
 
-    this.runtime = await provisionRuntime(args.forceReprovision, {
+    const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,
       requireChecksum: args.requireChecksum
     });
-    this.session = await getOrCreateSession(this.runtime, {
+    const session = await getOrCreateSession(runtime, {
       sampleRate: args.sampleRate,
       blockSize: args.blockSize,
       device: args.device,
@@ -845,7 +835,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       limiterThreshold: args.limiterThreshold
     });
 
-    const status = await this.session.getStatus();
+    const status = await session.getStatus();
 
     return {
       content: [{
@@ -853,15 +843,15 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
         text: JSON.stringify({
           success: true,
           runtime: {
-            sclangPath: this.runtime.sclangPath,
-            scsynthPath: this.runtime.scsynthPath,
-            supernovaPath: this.runtime.supernovaPath,
-            scDir: this.runtime.scDir,
-            version: this.runtime.version,
-            isManaged: this.runtime.isManaged,
-            sha256: this.runtime.sha256,
-            checksumVerified: this.runtime.checksumVerified,
-            integrityWarning: this.runtime.integrityWarning
+            sclangPath: runtime.sclangPath,
+            scsynthPath: runtime.scsynthPath,
+            supernovaPath: runtime.supernovaPath,
+            scDir: runtime.scDir,
+            version: runtime.version,
+            isManaged: runtime.isManaged,
+            sha256: runtime.sha256,
+            checksumVerified: runtime.checksumVerified,
+            integrityWarning: runtime.integrityWarning
           },
           server: status
         }, null, 2)
@@ -869,13 +859,22 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     };
   }
 
-  private async handlePlayCode(args: z.infer<typeof PLAY_CODE_SCHEMA>) {
-    if (!this.session) {
-      throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
-    }
+  private async handleShutdownEngine(_args: z.infer<typeof SHUTDOWN_ENGINE_SCHEMA>) {
+    const stopped = await shutdownGlobalSession();
+    return this.jsonResponse({
+      success: true,
+      stopped,
+      running: false,
+      message: stopped
+        ? "SuperCollider engine shut down (sclang and scsynth stopped)."
+        : "SuperCollider engine was already stopped."
+    });
+  }
 
+  private async handlePlayCode(args: z.infer<typeof PLAY_CODE_SCHEMA>) {
     assertSafeSclangCode(args.code, "play_code");
-    const result = await this.session.evaluate(args.code, args.timeout);
+    const session = await ensureGlobalSession();
+    const result = await session.evaluate(args.code, args.timeout);
 
     return {
       content: [{
@@ -891,31 +890,34 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     };
   }
 
-  private async handleStopAll(args: z.infer<typeof STOP_ALL_SCHEMA>) {
-    if (!this.session) {
-      throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
+  private async handleStopAll(_args: z.infer<typeof STOP_ALL_SCHEMA>) {
+    const session = getGlobalSession();
+    if (!session || !session.isRunning()) {
+      return this.jsonResponse({
+        success: true,
+        wasRunning: false,
+        message: "SuperCollider engine is not running (nothing to silence)."
+      });
     }
 
-    await this.session.stopAll();
+    await session.stopAll();
 
     return {
       content: [{
         type: "text",
-        text: JSON.stringify({ success: true, message: "All sound stopped (CmdPeriod.run)" }, null, 2)
+        text: JSON.stringify({ success: true, wasRunning: true, message: "All sound stopped (CmdPeriod.run)" }, null, 2)
       }]
     };
   }
 
   private async handleListAndSetAudioDevice(args: z.infer<typeof LIST_AND_SET_AUDIO_DEVICE_SCHEMA>) {
-    if (!this.session) {
-      throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
-    }
+    const session = await ensureGlobalSession();
 
-    const devices = await this.session.listAudioDevices();
+    const devices = await session.listAudioDevices();
     let switched: Record<string, string> | undefined;
 
     if (args.setDevice || args.setOutDevice || args.setInDevice) {
-      await this.session.setAudioDevices({
+      await session.setAudioDevices({
         device: args.setDevice,
         outDevice: args.setOutDevice,
         inDevice: args.setInDevice
@@ -934,11 +936,10 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleExportWav(args: z.infer<typeof EXPORT_WAV_SCHEMA>) {
-    if (!this.session) {
-      throw new McpError(ErrorCode.InvalidRequest, "Engine not initialized. Call setup_engine first.");
-    }
+    assertSafeSclangCode(args.code, "export_wav");
+    const session = await ensureGlobalSession();
 
-    const rendered = await this.session.renderAudioFile({
+    const rendered = await session.renderAudioFile({
       code: args.code,
       outputPath: args.outputPath,
       duration: args.duration,
@@ -956,22 +957,24 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     });
   }
 
-  private async handleGetStatus(args: z.infer<typeof GET_STATUS_SCHEMA>) {
-    if (!this.session) {
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify({ success: false, error: "Engine not initialized. Call setup_engine first." }, null, 2)
-        }]
-      };
+  private async handleGetStatus(_args: z.infer<typeof GET_STATUS_SCHEMA>) {
+    const session = getGlobalSession();
+    if (!session || !session.isRunning()) {
+      return this.jsonResponse({
+        success: true,
+        running: false,
+        booted: false,
+        status: null,
+        message: "SuperCollider engine is stopped. It starts automatically on any music/synthesis prompt or setup_engine call."
+      });
     }
 
-    const status = await this.session.getStatus();
+    const status = await session.getStatus();
 
     return {
       content: [{
         type: "text",
-        text: JSON.stringify({ success: true, status }, null, 2)
+        text: JSON.stringify({ success: true, running: true, status }, null, 2)
       }]
     };
   }

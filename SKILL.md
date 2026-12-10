@@ -124,7 +124,8 @@ await mcp.callTool("export_scd_to_wav", {
 
 | Tool | Purpose |
 |------|---------|
-| `setup_engine` | Provision runtime, boot scsynth/supernova, configure channels/memory/devices/limiter & capabilities |
+| `setup_engine` | Optional explicit setup: provision runtime, boot scsynth/supernova, configure channels/memory/devices/limiter & capabilities (engine auto-starts with defaults on first music tool call) |
+| `shutdown_engine` | Shut down SuperCollider engine (`sclang` & `scsynth`/`supernova`) completely and release audio devices/memory |
 | `inspect_sc_class` | **Reflection**: exact class hierarchy, method signatures, arg names, defaults |
 | `lookup_sc_docs` | **Documentation**: official `.schelp` → clean Markdown with examples |
 | `create_scd_file` | Create `.scd` file, auto-evaluate (`autoPlay: true`) |
@@ -140,7 +141,7 @@ await mcp.callTool("export_scd_to_wav", {
 | `list_and_configure_midi` | Initialize `MIDIClient`, list sources/destinations, connect inputs & open `MIDIOut` |
 | `manage_extensions` | List extensions/Quarks, install `sc3-plugins`, register workspace extension paths, install Quarks |
 | `learn_supercollider` | Interactive curriculum, runnable starter `.scd` lessons, sound recipes, and official Tutorial/Guide index |
-| `stop_all` | Silence all sound (`CmdPeriod.run`, `Pdef`/`Tdef`/`Ndef`) |
+| `stop_all` | Silence all sound (`CmdPeriod.run`, `Pdef`/`Tdef`/`Ndef`) while keeping engine warm (use `shutdown_engine` to stop `sclang`/`scsynth` completely) |
 | `list_and_set_audio_device` | List/switch audio output and input devices |
 | `get_status` | Server status: boot, engine, CPU, synths, SynthDefs, channels, memory, limiter, devices |
 | `check_updates` | Check npm for newer package version |
@@ -168,7 +169,7 @@ await mcp.callTool("export_scd_to_wav", {
 
 | Prompt | Description |
 |--------|-------------|
-| `setup_and_status` | Boot SuperCollider engine (`setup_engine`) and verify server status (`get_status`) |
+| `status` | Check SuperCollider engine status (`get_status`) without booting if stopped |
 | `add_skill` | Copy `SKILL.md` into the current project root (`add_skill_file`) |
 | `compose_track` | Generate complete multi-track composition |
 | `design_synth` | Design custom SynthDef with best practices |

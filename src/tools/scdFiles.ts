@@ -2,8 +2,7 @@ import { z } from "zod";
 import { dirname, basename, relative, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
-  SCSession,
-  getGlobalSession,
+  ensureGlobalSession,
   escapeSclangString,
   AudioHeaderFormat,
   AudioSampleFormat,
@@ -64,14 +63,6 @@ function applySearchReplace(original: string, searchBlock: string, replaceBlock:
     throw new Error("searchBlock not found in file. Ensure exact match including whitespace.");
   }
   return original.slice(0, searchIdx) + replaceBlock + original.slice(searchIdx + searchBlock.length);
-}
-
-async function ensureSession(): Promise<SCSession> {
-  const session = getGlobalSession();
-  if (!session || !session.isRunning()) {
-    throw new Error("SuperCollider engine not running. Call setup_engine first.");
-  }
-  return session;
 }
 
 /**
@@ -200,7 +191,7 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
     const resolvedCode = resolveScdWithIncludes(filePath, formattedCode, [], `create_scd_file (${relPath})`);
-    const session = await ensureSession();
+    const session = await ensureGlobalSession();
     const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
     playResult = {
       output: result.output,
@@ -250,7 +241,7 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
   let playResult: { output: string; error: string | null; returnValue: unknown } | null = null;
   if (args.autoPlay) {
     const resolvedCode = resolveScdWithIncludes(filePath, newCode, [], `update_scd_file (${relPath})`);
-    const session = await ensureSession();
+    const session = await ensureGlobalSession();
     const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
     playResult = {
       output: result.output,
@@ -287,7 +278,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
     `play_scd_file (${relPath})`
   );
 
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
 
   if (args.stopPrevious) {
     await session.stopAll();
@@ -351,7 +342,7 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     scdCode = scdCode.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
 
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
   const rendered = await session.renderAudioFile({
     code: scdCode,
     outputPath: outputWavPath,

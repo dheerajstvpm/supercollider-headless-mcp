@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import {
   setSessionSecurityCapabilities
 } from "../dist/utils/sclangSecurity.js";
 import { validateGitHubAssetUrl } from "../dist/runtime/provisioner.js";
-import { SCSession } from "../dist/engine/scSession.js";
+import { SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
 import { playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
 import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
@@ -206,5 +207,118 @@ describe("learn_supercollider curriculum & recipes", () => {
     const res = await learnSuperCollider({ topic: "overview", goal: "acid bass" });
     assert.equal(res.mode, "goal_search");
     assert.ok(res.matchingRecipes && res.matchingRecipes.some(r => r.name.includes("303")));
+  });
+});
+
+describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
+  it("shutdownGlobalSession returns false when no session is running", async () => {
+    const stopped = await shutdownGlobalSession();
+    assert.equal(stopped, false);
+  });
+
+  it("exposes shutdown_engine, handles stopped state non-destructively, and documents auto-start in prompts", async () => {
+    const child = spawn(process.execPath, ["dist/index.js"], {
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    let buffer = "";
+    const pending = new Map<number, { resolve: (msg: any) => void; reject: (err: Error) => void }>();
+    let nextId = 1;
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf-8");
+      while (true) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const waiter = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) {
+            waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          } else {
+            waiter.resolve(msg.result);
+          }
+        }
+      }
+    });
+
+    const rpc = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<any>((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Timed out waiting for MCP response to ${method}`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          reject: (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      const init = await rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" }
+      });
+      assert.match(init.instructions, /AUTO-START/i);
+      assert.match(init.instructions, /shutdown_engine/);
+
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+      const toolsRes = await rpc("tools/list");
+      const toolNames = (toolsRes.tools as Array<{ name: string }>).map(t => t.name);
+      assert.ok(toolNames.includes("shutdown_engine"));
+      assert.ok(toolNames.includes("setup_engine"));
+
+      const statusPayload = JSON.parse((await rpc("tools/call", { name: "get_status", arguments: {} })).content[0].text);
+      assert.equal(statusPayload.success, true);
+      assert.equal(statusPayload.running, false);
+
+      const stopPayload = JSON.parse((await rpc("tools/call", { name: "stop_all", arguments: {} })).content[0].text);
+      assert.equal(stopPayload.success, true);
+      assert.equal(stopPayload.wasRunning, false);
+
+      const logsPayload = JSON.parse((await rpc("tools/call", { name: "get_logs", arguments: {} })).content[0].text);
+      assert.equal(logsPayload.success, true);
+      assert.equal(logsPayload.running, false);
+      assert.equal(logsPayload.count, 0);
+
+      const shutdownPayload = JSON.parse((await rpc("tools/call", { name: "shutdown_engine", arguments: {} })).content[0].text);
+      assert.equal(shutdownPayload.success, true);
+      assert.equal(shutdownPayload.stopped, false);
+      assert.equal(shutdownPayload.running, false);
+
+      const unsafeRes = await rpc("tools/call", { name: "play_code", arguments: { code: `"whoami".unixCmd;` } });
+      assert.equal(unsafeRes.isError, true);
+      assert.match(unsafeRes.content[0].text, /Security policy blocked/);
+
+      const promptsList = await rpc("prompts/list");
+      const promptNames = (promptsList.prompts as Array<{ name: string }>).map(p => p.name);
+      assert.ok(promptNames.includes("status"));
+      assert.ok(!promptNames.includes("setup_and_status"));
+
+      const statusPromptRes = await rpc("prompts/get", { name: "status" });
+      assert.match(statusPromptRes.messages[0].content.text, /get_status/);
+
+      const promptRes = await rpc("prompts/get", { name: "learn_supercollider", arguments: { topic: "fundamentals" } });
+      const promptText = promptRes.messages[0].content.text as string;
+      assert.match(promptText, /boots automatically/i);
+      assert.doesNotMatch(promptText, /Ensure the audio engine is running/i);
+    } finally {
+      child.stdin.end();
+      child.kill();
+    }
   });
 });

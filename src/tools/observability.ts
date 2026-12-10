@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { existsSync } from "node:fs";
 import {
-  SCSession,
+  ensureGlobalSession,
   getGlobalSession,
   escapeSclangString,
   toSclangPath
@@ -55,16 +55,17 @@ const LIST_AND_CONFIGURE_MIDI_SCHEMA = z.object({
   outputKey: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/).optional().default("default").describe("Key name in ~mcpMidiOut for opened MIDI output")
 });
 
-async function ensureSession(): Promise<SCSession> {
+export async function getLogs(args: z.infer<typeof GET_LOGS_SCHEMA>) {
   const session = getGlobalSession();
   if (!session || !session.isRunning()) {
-    throw new Error("SuperCollider engine not running. Call setup_engine first.");
+    return {
+      success: true,
+      running: false,
+      count: 0,
+      latestId: 0,
+      entries: []
+    };
   }
-  return session;
-}
-
-export async function getLogs(args: z.infer<typeof GET_LOGS_SCHEMA>) {
-  const session = await ensureSession();
   const data = session.getLogs({
     limit: args.limit,
     sinceId: args.sinceId,
@@ -72,6 +73,7 @@ export async function getLogs(args: z.infer<typeof GET_LOGS_SCHEMA>) {
   });
   return {
     success: true,
+    running: true,
     count: data.entries.length,
     latestId: data.latestId,
     entries: data.entries
@@ -79,7 +81,7 @@ export async function getLogs(args: z.infer<typeof GET_LOGS_SCHEMA>) {
 }
 
 export async function analyzeAudio(args: z.infer<typeof ANALYZE_AUDIO_SCHEMA>) {
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
 
   if (args.filePath) {
     const { fullPath, relativePath } = resolveSafeWorkspacePath(args.filePath, {
@@ -231,7 +233,7 @@ function formatScControlValue(val: number | number[]): string {
 }
 
 export async function setControl(args: z.infer<typeof SET_CONTROL_SCHEMA>) {
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
 
   if (args.targetType === "limiter") {
     const enabled = args.enabled ?? true;
@@ -314,7 +316,7 @@ export async function listAudioFiles(args: z.infer<typeof LIST_AUDIO_FILES_SCHEM
 }
 
 export async function loadAudioBuffer(args: z.infer<typeof LOAD_AUDIO_BUFFER_SCHEMA>) {
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
   const { fullPath, relativePath } = resolveSafeWorkspacePath(args.filePath, {
     allowedExtensions: [".wav", ".aiff", ".aif", ".flac", ".ogg"]
   });
@@ -360,7 +362,7 @@ export async function loadAudioBuffer(args: z.infer<typeof LOAD_AUDIO_BUFFER_SCH
 }
 
 export async function listAndConfigureMidi(args: z.infer<typeof LIST_AND_CONFIGURE_MIDI_SCHEMA>) {
-  const session = await ensureSession();
+  const session = await ensureGlobalSession();
   const lines: string[] = [
     `if (MIDIClient.initialized.not) { MIDIClient.init; };`
   ];

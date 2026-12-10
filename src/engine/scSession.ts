@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { randomUUID } from "node:crypto";
-import { RuntimeInfo } from "../runtime/provisioner.js";
+import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 import { assertSafeSclangCode, SecurityCapabilityFlags } from "../utils/sclangSecurity.js";
 
@@ -1126,6 +1126,7 @@ usedMode;
 }
 
 let globalSession: SCSession | null = null;
+let pendingSessionPromise: Promise<SCSession> | null = null;
 
 function sessionOptionsDiffer(current: SessionOptions, next?: Partial<SessionOptions>): boolean {
   if (!next) return false;
@@ -1148,7 +1149,7 @@ function sessionOptionsDiffer(current: SessionOptions, next?: Partial<SessionOpt
   return keys.some(k => next[k] !== undefined && next[k] !== current[k]);
 }
 
-export async function getOrCreateSession(
+async function createOrReuseSession(
   runtime: RuntimeInfo,
   options?: Partial<SessionOptions>,
   forceRestart: boolean = false
@@ -1166,13 +1167,62 @@ export async function getOrCreateSession(
   return globalSession;
 }
 
+export async function getOrCreateSession(
+  runtime: RuntimeInfo,
+  options?: Partial<SessionOptions>,
+  forceRestart: boolean = false
+): Promise<SCSession> {
+  if (pendingSessionPromise) {
+    try {
+      await pendingSessionPromise;
+    } catch {
+      // Previous auto-boot failed; proceed with explicit session creation
+    }
+  }
+
+  return await createOrReuseSession(runtime, options, forceRestart);
+}
+
+/**
+ * Return the active SuperCollider session, automatically provisioning the runtime
+ * and booting sclang/scsynth with default options if the engine is not running yet.
+ */
+export async function ensureGlobalSession(): Promise<SCSession> {
+  if (globalSession && globalSession.isRunning()) {
+    return globalSession;
+  }
+
+  if (pendingSessionPromise) {
+    return await pendingSessionPromise;
+  }
+
+  pendingSessionPromise = (async () => {
+    const runtime = await provisionRuntime(false);
+    return await createOrReuseSession(runtime);
+  })().finally(() => {
+    pendingSessionPromise = null;
+  });
+
+  return await pendingSessionPromise;
+}
+
 export function getGlobalSession(): SCSession | null {
   return globalSession;
 }
 
-export async function shutdownGlobalSession(): Promise<void> {
+export async function shutdownGlobalSession(): Promise<boolean> {
+  if (pendingSessionPromise) {
+    try {
+      await pendingSessionPromise;
+    } catch {
+      // Ignore boot errors during shutdown
+    }
+  }
+
   if (globalSession) {
     await globalSession.shutdown();
     globalSession = null;
+    return true;
   }
+  return false;
 }
