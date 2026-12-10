@@ -20,6 +20,8 @@ import {
 } from "../dist/utils/pathSecurity.js";
 import {
   assertSafeSclangCode,
+  getAllowedScoreCommands,
+  getAllowedSclangSymbols,
   stripSclangComments,
   setSessionSecurityCapabilities
 } from "../dist/utils/sclangSecurity.js";
@@ -653,17 +655,25 @@ describe("provisioner security", () => {
       /Checksum verification required/
     );
 
-    // Explicit opt-out allows unverified HTTPS download unless host env enforces verification
-    const unverified = await verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false });
-    assert.equal(unverified.checksumVerified, false);
-    assert.match(unverified.integrityWarning ?? "", /without independent digest verification/);
-
     const prevReq = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
-    process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = "true";
+    delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
     try {
+      // Unverified opt-out is blocked at the choke point unless host env authorizes it
       await assert.rejects(
         () => verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false }),
-        /Checksum verification required/
+        /Security policy blocked verify_archive/
+      );
+
+      // Explicit host authorization permits unverified HTTPS download with warning
+      process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = "false";
+      const unverified = await verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false });
+      assert.equal(unverified.checksumVerified, false);
+      assert.match(unverified.integrityWarning ?? "", /without independent digest verification/);
+
+      process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = "true";
+      await assert.rejects(
+        () => verifyArchiveIntegrity([], "SuperCollider.zip", payload, { requireChecksum: false }),
+        /Security policy blocked verify_archive/
       );
     } finally {
       if (prevReq === undefined) delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
@@ -800,9 +810,85 @@ describe("SCSession evaluation isolation & buffer cap", () => {
     assert.ok(script.includes("var enforceSafeScore = true;"));
     assert.ok(script.includes("validateScoreMsgs.value(userResult.score);"));
     assert.ok(script.includes("validateScoreMsgs.value(patScore.score);"));
+    assert.ok(script.includes("validateScoreMsg.value(arg, depth + 1);"));
+    assert.ok(script.includes("arg.isKindOf(RawArray)"));
+    assert.ok(script.includes("msg[1].isKindOf(Int8Array).not"));
+    assert.ok(script.includes("SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"));
     assert.ok(script.includes("~mcpAuthorizedBufferPaths[buf.bufnum] == buf.path"));
     assert.ok(script.includes('errMsg.contains("Security policy blocked")'));
     assert.ok(!script.includes("allowedScoreCmds = IdentitySet[\n  \\b_write"));
+
+    const extendedScript = buildRenderScript({
+      sclangOutPath: "/tmp/out.wav",
+      sclangOscPath: "/tmp/nrt.osc",
+      sampleRate: 48000,
+      headerFormat: "wav",
+      sampleFormat: "int24",
+      channels: 2,
+      duration: 5,
+      renderMode: "auto",
+      escapedCode: "Score([]);",
+      memSize: 65536,
+      numWireBufs: 512,
+      enforceSafeScore: true,
+      extraAllowedScoreCmds: ["/b_read", "d_load"]
+    });
+    assert.ok(extendedScript.includes("\\b_read, \\d_load"));
+  });
+
+  it("supports scoped host allowlists and clear opt-in guidance for sclang symbols and Score commands", async () => {
+    const prevSymbols = process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"];
+    const prevScoreCmds = process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"];
+    const prevQuarks = process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
+    const prevReqChecksum = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
+
+    try {
+      assert.throws(
+        () => assertSafeSclangCode(`myObj.read("x");`),
+        /SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS/
+      );
+      assert.throws(
+        () => assertSafeSclangCode(`Quarks.install("Vowel");`),
+        /SUPERCOLLIDER_MCP_ALLOW_QUARKS=true.*allowQuarks: true/
+      );
+
+      process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = "read";
+      assert.deepEqual([...getAllowedSclangSymbols()], ["read"]);
+      assert.doesNotThrow(() => assertSafeSclangCode(`myObj.read("x");`));
+      assert.throws(() => assertSafeSclangCode(`myObj.write("x");`), /Security policy blocked/);
+      assert.throws(() => assertSafeSclangCode(`"id".unixCmd;`), /Security policy blocked/);
+
+      process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = "bad;token";
+      assert.throws(() => getAllowedSclangSymbols(), /Invalid symbol/);
+
+      process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = "/b_read, d_load";
+      assert.deepEqual(getAllowedScoreCommands(), ["b_read", "d_load"]);
+
+      process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = "bad cmd!";
+      assert.throws(() => getAllowedScoreCommands(), /Invalid OSC command/);
+
+      process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"] = "true";
+      delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
+      await assert.rejects(
+        () =>
+          manageExtensions({
+            action: "install_sc3_plugins",
+            requireChecksum: false,
+            force: false,
+            recompile: false
+          }),
+        /requireChecksum: false.*SUPERCOLLIDER_REQUIRE_CHECKSUM=false/
+      );
+    } finally {
+      if (prevSymbols === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"];
+      else process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = prevSymbols;
+      if (prevScoreCmds === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"];
+      else process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = prevScoreCmds;
+      if (prevQuarks === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
+      else process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"] = prevQuarks;
+      if (prevReqChecksum === undefined) delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
+      else process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = prevReqChecksum;
+    }
   });
 
   it("uses an unpredictable private temporary directory when home config path is unwritable", () => {

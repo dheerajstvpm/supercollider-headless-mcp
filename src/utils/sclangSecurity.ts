@@ -15,6 +15,22 @@ export function isUnverifiedDownloadAuthorized(): boolean {
   return val === "0" || val === "false";
 }
 
+export function assertChecksumDownloadPolicy(
+  options: { requireChecksum?: boolean; expectedSha256?: string },
+  contextLabel: string
+): void {
+  const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim();
+  if (configuredSha) {
+    return;
+  }
+  const requireChecksum = options.requireChecksum ?? true;
+  if (!requireChecksum && !isUnverifiedDownloadAuthorized()) {
+    throw new Error(
+      `Security policy blocked ${contextLabel}: 'requireChecksum: false' requires host environment authorization (set SUPERCOLLIDER_REQUIRE_CHECKSUM=false or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true in your MCP server env, or provide expectedSha256).`
+    );
+  }
+}
+
 export interface SecurityCapabilityFlags {
   allowOSC?: boolean;
   allowQuarks?: boolean;
@@ -48,6 +64,30 @@ export function isHostCapabilityAuthorized(capability: SecurityCapability): bool
   }
 }
 
+export function assertHostCapabilityAuthorized(
+  capability: Exclude<SecurityCapability, "score">,
+  contextLabel: string,
+  requirementLabel?: string,
+  options: { allowSessionFlag?: boolean } = {}
+): void {
+  const authorized = options.allowSessionFlag
+    ? isUnsafeSclangAllowed() || isCapabilityEnabled(capability)
+    : isHostCapabilityAuthorized(capability);
+  if (authorized) {
+    return;
+  }
+  const envVar = `SUPERCOLLIDER_MCP_ALLOW_${capability.toUpperCase()}=true`;
+  const setupParamMap: Record<Exclude<SecurityCapability, "score">, string> = {
+    osc: "allowOSC",
+    quarks: "allowQuarks",
+    hid: "allowHID"
+  };
+  const target = requirementLabel ?? `'${setupParamMap[capability]}'`;
+  throw new Error(
+    `Security policy blocked ${contextLabel}: ${target} requires host environment authorization (set ${envVar} or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true in your MCP server env).`
+  );
+}
+
 export function getSessionSecurityCapabilities(): SecurityCapabilityFlags {
   return {
     allowOSC: sessionCapabilities.allowOSC === true || isEnvFlagEnabled("SUPERCOLLIDER_MCP_ALLOW_OSC"),
@@ -65,6 +105,53 @@ interface BlockedRule {
   label: string;
   pattern: RegExp;
   capability?: SecurityCapability;
+  alternative?: string;
+  allowSymbolOptIn?: boolean;
+}
+
+const VALID_SYMBOL_TOKEN_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Parse host-configured comma-separated sclang symbol exemptions from
+ * SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS (for resolving false positives without
+ * disabling all sandboxing via SUPERCOLLIDER_MCP_ALLOW_UNSAFE).
+ */
+export function getAllowedSclangSymbols(): Set<string> {
+  const raw = process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"]?.trim();
+  if (!raw) return new Set();
+  const allowed = new Set<string>();
+  for (const part of raw.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (!VALID_SYMBOL_TOKEN_REGEX.test(token)) {
+      throw new Error(
+        `Invalid symbol '${token}' in SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS (expected identifier matching ${VALID_SYMBOL_TOKEN_REGEX}).`
+      );
+    }
+    allowed.add(token);
+  }
+  return allowed;
+}
+
+/**
+ * Parse host-configured extra NRT Score OSC commands from
+ * SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS (comma-separated, optional leading '/').
+ */
+export function getAllowedScoreCommands(): string[] {
+  const raw = process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"]?.trim();
+  if (!raw) return [];
+  const cmds: string[] = [];
+  for (const part of raw.split(",")) {
+    const cmd = part.trim().replace(/^\/+/, "");
+    if (!cmd) continue;
+    if (!VALID_SYMBOL_TOKEN_REGEX.test(cmd)) {
+      throw new Error(
+        `Invalid OSC command '${part.trim()}' in SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS (expected identifier like 'b_read').`
+      );
+    }
+    cmds.push(cmd);
+  }
+  return cmds;
 }
 
 const BLOCKED_SCLANG_RULES: BlockedRule[] = [
@@ -78,33 +165,44 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Filesystem, archive, History, or SoundFile class (File/PathName/Archive/History/SoundFile)",
-    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile|History|SCDoc)\b/
+    pattern: /\b(File|UnixFILE|FileReader|TabFileReader|CSVFileReader|SemiColonFileReader|PathName|Archive|SoundFile|History|SCDoc)\b/,
+    alternative: "Use list_audio_files, load_audio_buffer (~mcpBuffers), analyze_audio, or create_scd_file for workspace-safe file access.",
+    allowSymbolOptIn: true
   },
   {
     label: "Archive, History, file-parsing, or path-standardization method",
-    pattern: /\b(writeArchive|readArchive|loadArchive|writeTextArchive|readTextArchive|writeBinaryArchive|readBinaryArchive|asTextArchive|asBinaryArchive|standardizePath|realPath|absolutePath|pathMatch|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile|cachedBuffersDo)\b|\.\s*(mkdir|path_)\b|\b(mkdir|path_)\s*\(|\.\s*path\s*=(?!=)/
+    pattern: /\b(writeArchive|readArchive|loadArchive|writeTextArchive|readTextArchive|writeBinaryArchive|readBinaryArchive|asTextArchive|asBinaryArchive|standardizePath|realPath|absolutePath|pathMatch|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile|cachedBuffersDo)\b|\.\s*(mkdir|path_)\b|\b(mkdir|path_)\s*\(|\.\s*path\s*=(?!=)/,
+    allowSymbolOptIn: true
   },
   {
     label: "Direct disk read/write method (.read/.write)",
-    pattern: /\b(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/
+    pattern: /\b(read|readChannel|readNoUpdate|cueSoundFile|write|allocRead|allocReadChannel)\s*\(/,
+    alternative: "Use load_audio_buffer (for samples into ~mcpBuffers) or export_wav / export_scd_to_wav (for audio output).",
+    allowSymbolOptIn: true
   },
   {
     label: "Environment variable access (getenv/setenv)",
-    pattern: /\b(getenv|setenv|unsetenv)\b/
+    pattern: /\b(getenv|setenv|unsetenv)\b/,
+    allowSymbolOptIn: true
   },
   {
     label: "Quarks or LanguageConfig class",
     pattern: /\b(LanguageConfig|Quarks|Quark)\b|\.\s*(include|exclude)\b|\b(include|exclude)\s*\(/,
-    capability: "quarks"
+    capability: "quarks",
+    alternative: "Use the manage_extensions tool (list, install_sc3_plugins, add_include_path, install_quark) instead.",
+    allowSymbolOptIn: true
   },
   {
     label: "Unconstrained audio/SynthDef/Score file write primitive",
-    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|recordNRTThen|writeOnce|Recorder|saveToFile|writeOSCFile|writeFromFile)\b|\.\s*(record|store)\b|\b(record|store)\s*\(/
+    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|recordNRTThen|writeOnce|Recorder|saveToFile|writeOSCFile|writeFromFile)\b|\.\s*(record|store)\b|\b(record|store)\s*\(/,
+    alternative: "Use SynthDef(...).add for live synthesis and export_wav / export_scd_to_wav for workspace-safe audio rendering.",
+    allowSymbolOptIn: true
   },
   {
     label: "Score live OSC bundle playback outside offline NRT export",
     pattern: /\bScore\b/,
-    capability: "score"
+    capability: "score",
+    alternative: "Save or pass Score code to export_wav / export_scd_to_wav for offline NRT rendering."
   },
   {
     label: "External network OSC primitive (NetAddr)",
@@ -114,11 +212,14 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   {
     label: "Raw OSC messaging (sendMsg/sendBundle/addr)",
     pattern: /\b(sendMsg|listSendMsg|sendBundle|listSendBundle|sendRaw|sendStatusMsg)\b|\.\s*addr\b|\baddr\s*\(/,
-    capability: "osc"
+    capability: "osc",
+    alternative: "Use set_control for live node/group/bus/Ndef parameter updates."
   },
   {
     label: "Server OSC filesystem command (b_read/b_write/d_load/loadDirectory)",
-    pattern: /\b(b_read|b_readChannel|b_allocRead|b_allocReadChannel|b_write|d_load|d_loadDir|loadDirectory)\b/
+    pattern: /\b(b_read|b_readChannel|b_allocRead|b_allocReadChannel|b_write|d_load|d_loadDir|loadDirectory)\b/,
+    alternative: "Use load_audio_buffer (~mcpBuffers) to load workspace audio samples safely.",
+    allowSymbolOptIn: true
   },
   {
     label: "Hardware I/O primitive (SerialPort/HID)",
@@ -139,7 +240,9 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Main/Server/process lifecycle or OS control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(|\.\s*(exit|quit)\b|\b(exit|quit)\s*\(/
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(|\.\s*(exit|quit)\b|\b(exit|quit)\s*\(/,
+    alternative: "Use stop_all to silence audio or shutdown_engine to stop the server cleanly.",
+    allowSymbolOptIn: true
   },
   {
     label: "Platform directory or process control",
@@ -147,11 +250,14 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Dynamic code evaluation (compile/interpret/executeFile/load)",
-    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b|\.\s*load\b|\bload\s*\(/
+    pattern: /\b(compile|compileFile|interpret|interpretPrint|executeFile|loadPaths|loadRelative)\b|\.\s*load\b|\bload\s*\(/,
+    alternative: "Use '// @include \"other.scd\"' or includeFiles in play_scd_file / export_scd_to_wav instead.",
+    allowSymbolOptIn: true
   },
   {
     label: "Dynamic class or method reflection (asClass/Class/allClasses/findMethod)",
-    pattern: /\b(asClass|findMethod|findRespondingMethodFor|findOverriddenMethod|allClasses|allSubclasses|subclasses|superclasses|superclassesDo|nextclass|ownerClass|classVars|instVarAt|instVarPut|instVarSize|slotAt|slotPut|slotKey|slotIndex|slotsDo|slotValuesDo|getSlots|setSlots|getBackTrace|dumpBackTrace|dumpDetailedBackTrace|dumpByteCodes|dumpClassSubtree|Class|Meta_Class)\b|\.\s*methods\b/
+    pattern: /\b(asClass|findMethod|findRespondingMethodFor|findOverriddenMethod|allClasses|allSubclasses|subclasses|superclasses|superclassesDo|nextclass|ownerClass|classVars|instVarAt|instVarPut|instVarSize|slotAt|slotPut|slotKey|slotIndex|slotsDo|slotValuesDo|getSlots|setSlots|getBackTrace|dumpBackTrace|dumpDetailedBackTrace|dumpByteCodes|dumpClassSubtree|Class|Meta_Class)\b|\.\s*methods\b/,
+    alternative: "Use the inspect_sc_class tool for class and method introspection."
   },
   {
     label: "Dynamic method dispatch (perform/Message/MethodQuote/applyTo)",
@@ -304,6 +410,43 @@ export function isCapabilityEnabled(capability: SecurityCapability, overrides?: 
   }
 }
 
+function formatBlockedSclangError(
+  contextLabel: string,
+  rule: BlockedRule,
+  rawMatch: string,
+  normalizedToken: string
+): Error {
+  const parts: string[] = [
+    `Security policy blocked ${contextLabel}: disallowed ${rule.label} ('${rawMatch}').`
+  ];
+  if (rule.alternative) {
+    parts.push(rule.alternative);
+  }
+  if (rule.capability === "score") {
+    parts.push(
+      `Use export_wav or export_scd_to_wav for offline Score NRT rendering, or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true in your MCP server env.`
+    );
+  } else if (rule.capability) {
+    const envVar = `SUPERCOLLIDER_MCP_ALLOW_${rule.capability.toUpperCase()}=true`;
+    const setupParamMap: Record<Exclude<SecurityCapability, "score">, string> = {
+      osc: "allowOSC",
+      quarks: "allowQuarks",
+      hid: "allowHID"
+    };
+    const setupParam = `${setupParamMap[rule.capability]}: true`;
+    parts.push(
+      `To allow this capability, set ${envVar} in your MCP server env and pass ${setupParam} to setup_engine (or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
+    );
+  } else if (rule.allowSymbolOptIn && VALID_SYMBOL_TOKEN_REGEX.test(normalizedToken)) {
+    parts.push(
+      `If you intentionally need '${normalizedToken}', add '${normalizedToken}' to SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS in your MCP server env (or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
+    );
+  } else {
+    parts.push(`Set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true in your MCP server env to permit unrestricted sclang execution.`);
+  }
+  return new Error(parts.join(" "));
+}
+
 /**
  * Verify that user- or file-supplied sclang code does not invoke dangerous OS,
  * filesystem, network, or dynamic evaluation primitives unless explicitly opted in.
@@ -318,24 +461,27 @@ export function assertSafeSclangCode(
   }
 
   const stripped = stripSclangComments(code);
+  const allowedSymbols = getAllowedSclangSymbols();
 
   for (const rule of BLOCKED_SCLANG_RULES) {
     if (rule.capability && isCapabilityEnabled(rule.capability, overrides)) {
       if (rule.capability === "score" && /\bScore\b/.test(stripped) && /(\.\s*play\b|\bplay\s*\()/.test(stripped)) {
         throw new Error(
-          `Security policy blocked ${contextLabel}: Score live playback (.play) is disallowed; return the Score object for NRT rendering instead.`
+          `Security policy blocked ${contextLabel}: Score live playback (.play) is disallowed; return the Score object for NRT rendering instead, or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true in your MCP server env.`
         );
       }
       continue;
     }
-    const match = stripped.match(rule.pattern);
-    if (match) {
-      const hint = rule.capability
-        ? `Enable capability '${rule.capability}' in setup_engine or set SUPERCOLLIDER_MCP_ALLOW_${rule.capability.toUpperCase()}=true (or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
-        : `Set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true to permit unrestricted sclang execution.`;
-      throw new Error(
-        `Security policy blocked ${contextLabel}: disallowed ${rule.label} ('${match[0]}'). ${hint}`
-      );
+
+    const flags = rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`;
+    const globalRegex = new RegExp(rule.pattern.source, flags);
+    for (const match of stripped.matchAll(globalRegex)) {
+      const rawMatch = match[0];
+      const normalizedToken = rawMatch.replace(/^[\s.]+|[\s(=]+$/g, "");
+      if (rule.allowSymbolOptIn && allowedSymbols.has(normalizedToken)) {
+        continue;
+      }
+      throw formatBlockedSclangError(contextLabel, rule, rawMatch, normalizedToken);
     }
   }
 }

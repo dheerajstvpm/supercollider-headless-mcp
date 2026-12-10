@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import {
   ensureGlobalSession,
@@ -19,7 +19,10 @@ import {
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
 import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { isCapabilityEnabled, isUnsafeSclangAllowed } from "../utils/sclangSecurity.js";
+import {
+  assertChecksumDownloadPolicy,
+  assertHostCapabilityAuthorized
+} from "../utils/sclangSecurity.js";
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
 const SC3_PLUGINS_REPO_PREFIX = "/supercollider/sc3-plugins/";
@@ -82,15 +85,22 @@ async function restartSessionIfNeeded(recompile: boolean) {
 }
 
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
-  if (args.action !== "list" && !isUnsafeSclangAllowed() && !isCapabilityEnabled("quarks")) {
+  if (args.action !== "list") {
     const req =
       args.action === "add_include_path" || args.action === "remove_include_path"
         ? "LanguageConfig include path modifications"
         : args.action === "install_sc3_plugins" || args.action === "uninstall_sc3_plugins"
           ? "installing or removing native sc3-plugins extensions"
           : "Quarks installation/removal";
-    throw new Error(
-      `Security policy blocked manage_extensions (${args.action}): ${req} require SUPERCOLLIDER_MCP_ALLOW_QUARKS=true (or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true).`
+    assertHostCapabilityAuthorized("quarks", `manage_extensions (${args.action})`, req, {
+      allowSessionFlag: true
+    });
+  }
+
+  if (args.action === "install_sc3_plugins") {
+    assertChecksumDownloadPolicy(
+      { requireChecksum: args.requireChecksum, expectedSha256: args.expectedSha256 },
+      "manage_extensions (install_sc3_plugins)"
     );
   }
 
@@ -220,10 +230,8 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
     };
   }
 
-  if (existsSync(sc3Dir)) {
-    rmSync(sc3Dir, { recursive: true, force: true });
-  }
-  mkdirSync(sc3Dir, { recursive: true });
+  mkdirSync(EXTENSIONS_BASE, { recursive: true });
+  const stageDir = mkdtempSync(join(EXTENSIONS_BASE, ".sc3-stage-"));
 
   let integrity: { sha256: string; checksumVerified: boolean; integrityWarning?: string };
   let releaseTag: string;
@@ -257,19 +265,25 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
 
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, {
       expectedSha256: args.expectedSha256,
-      requireChecksum: args.requireChecksum,
+      requireChecksum: args.requireChecksum ?? true,
       allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
     });
 
-    const archivePath = join(sc3Dir, archiveName);
+    const archivePath = join(stageDir, archiveName);
     await writeFile(archivePath, archiveBuffer);
 
-    await extractArchive(archivePath, sc3Dir, plt);
+    await extractArchive(archivePath, stageDir, plt);
     rmSync(archivePath, { force: true });
-    assertNoEscapingSymlinks(sc3Dir);
-  } catch (err) {
-    rmSync(sc3Dir, { recursive: true, force: true });
-    throw err;
+    assertNoEscapingSymlinks(stageDir);
+
+    if (existsSync(sc3Dir)) {
+      rmSync(sc3Dir, { recursive: true, force: true });
+    }
+    renameSync(stageDir, sc3Dir);
+  } finally {
+    if (existsSync(stageDir)) {
+      rmSync(stageDir, { recursive: true, force: true });
+    }
   }
 
   const scPath = toSclangPath(sc3Dir);

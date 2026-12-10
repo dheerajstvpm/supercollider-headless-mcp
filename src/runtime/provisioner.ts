@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFi
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
+import { assertChecksumDownloadPolicy } from "../utils/sclangSecurity.js";
 
 function getPlatform(): string {
   return platform;
@@ -224,6 +225,7 @@ export async function verifyArchiveIntegrity(
   archiveBuffer: Buffer,
   options: ProvisionOptions = {}
 ): Promise<{ sha256: string; checksumVerified: boolean; integrityWarning?: string }> {
+  assertChecksumDownloadPolicy(options, `verify_archive (${archiveName})`);
   const actualHex = createHash("sha256").update(archiveBuffer).digest("hex").toLowerCase();
 
   const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim().toLowerCase();
@@ -735,8 +737,10 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
   const system = checkSystemInstallations();
   if (system && !force) return system;
 
-  if (existsSync(runtimeDir)) rmSync(runtimeDir, { recursive: true, force: true });
-  mkdirSync(runtimeDir, { recursive: true });
+  assertChecksumDownloadPolicy(options, "provision_runtime");
+
+  mkdirSync(RUNTIME_BASE, { recursive: true });
+  const stageDir = mkdtempSync(join(RUNTIME_BASE, ".sc-stage-"));
 
   let integrity: { sha256: string; checksumVerified: boolean; integrityWarning?: string };
   let found: { sclang: string; scsynth: string; supernova?: string; resolvedDir: string } | null = null;
@@ -747,7 +751,7 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
     if (!assetUrl) throw new Error(`No suitable release asset found for ${plt}/${archName}`);
 
     const archiveName = extractSafeArchiveName(assetUrl, plt);
-    const archivePath = join(runtimeDir, archiveName);
+    const archivePath = join(stageDir, archiveName);
 
     const archiveBuffer = await downloadToBuffer(assetUrl);
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, options);
@@ -756,20 +760,27 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
     }
     const fsPromises = await import("node:fs/promises");
     await fsPromises.writeFile(archivePath, archiveBuffer);
-    await extractArchive(archivePath, runtimeDir, plt);
+    await extractArchive(archivePath, stageDir, plt);
     rmSync(archivePath, { force: true });
-    assertNoEscapingSymlinks(runtimeDir);
+    assertNoEscapingSymlinks(stageDir);
+
+    const stageFound = findSCLangAndSCSynth(stageDir);
+    if (!stageFound) throw new Error("Failed to locate sclang/scsynth after extraction");
+
+    pruneBloat(stageFound.resolvedDir);
+    if (stageFound.resolvedDir !== stageDir) {
+      pruneBloat(stageDir);
+    }
+
+    if (existsSync(runtimeDir)) rmSync(runtimeDir, { recursive: true, force: true });
+    renameSync(stageDir, runtimeDir);
 
     found = findSCLangAndSCSynth(runtimeDir);
-    if (!found) throw new Error("Failed to locate sclang/scsynth after extraction");
-
-    pruneBloat(found.resolvedDir);
-    if (found.resolvedDir !== runtimeDir) {
-      pruneBloat(runtimeDir);
+    if (!found) throw new Error("Failed to locate sclang/scsynth after runtime staging");
+  } finally {
+    if (existsSync(stageDir)) {
+      rmSync(stageDir, { recursive: true, force: true });
     }
-  } catch (err) {
-    rmSync(runtimeDir, { recursive: true, force: true });
-    throw err;
   }
 
   return {

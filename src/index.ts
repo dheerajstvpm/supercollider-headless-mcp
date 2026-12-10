@@ -59,9 +59,9 @@ import {
   LEARNING_SCHEMAS
 } from "./tools/learning.js";
 import {
+  assertChecksumDownloadPolicy,
+  assertHostCapabilityAuthorized,
   assertSafeSclangCode,
-  isHostCapabilityAuthorized,
-  isUnverifiedDownloadAuthorized,
   setSessionSecurityCapabilities
 } from "./utils/sclangSecurity.js";
 
@@ -196,7 +196,7 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 - Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles instead of loadRelative/executeFile.
 - Audio samples: put files in the workspace, discover with list_audio_files, load into ~mcpBuffers[\\key] with load_audio_buffer.
 - Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark, uninstall_sc3_plugins, remove_include_path, uninstall_quark).
-- Need external OSC (NetAddr), direct Quarks code, or HID/SerialPort? Enable allowOSC / allowQuarks / allowHID in setup_engine (or SUPERCOLLIDER_MCP_ALLOW_OSC/QUARKS/HID=true), or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true for full unrestricted sclang.
+- Need external OSC (NetAddr), direct Quarks code, or HID/SerialPort? Set SUPERCOLLIDER_MCP_ALLOW_OSC/QUARKS/HID=true in your MCP server env (and pass allowOSC/allowQuarks/allowHID in setup_engine), use SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS / SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS to allowlist specific symbols or NRT Score commands, or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true for unrestricted sclang.
 
 === LEARNING SUPERCOLLIDER ===
 - Call learn_supercollider for structured lessons, synthesis/pattern recipes, runnable starter .scd snippets, and an index of official HelpSource Tutorials & Guides.
@@ -812,28 +812,21 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleSetupEngine(args: z.infer<typeof SETUP_ENGINE_SCHEMA>) {
-    if (args.allowOSC && !isHostCapabilityAuthorized("osc")) {
-      throw new Error(
-        "Security policy blocked setup_engine: 'allowOSC' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_OSC=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
-      );
+    if (args.allowOSC) {
+      assertHostCapabilityAuthorized("osc", "setup_engine", "'allowOSC'");
     }
-    if (args.allowQuarks && !isHostCapabilityAuthorized("quarks")) {
-      throw new Error(
-        "Security policy blocked setup_engine: 'allowQuarks' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_QUARKS=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
-      );
+    if (args.allowQuarks) {
+      assertHostCapabilityAuthorized("quarks", "setup_engine", "'allowQuarks'");
     }
-    if (args.allowHID && !isHostCapabilityAuthorized("hid")) {
-      throw new Error(
-        "Security policy blocked setup_engine: 'allowHID' requires host environment authorization (set SUPERCOLLIDER_MCP_ALLOW_HID=true or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true)."
-      );
+    if (args.allowHID) {
+      assertHostCapabilityAuthorized("hid", "setup_engine", "'allowHID'");
     }
 
     const requireChecksum = args.requireChecksum ?? true;
-    if (!requireChecksum && !args.expectedSha256 && !isUnverifiedDownloadAuthorized()) {
-      throw new Error(
-        "Security policy blocked setup_engine: 'requireChecksum: false' requires host environment authorization (set SUPERCOLLIDER_REQUIRE_CHECKSUM=false or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true, or provide expectedSha256)."
-      );
-    }
+    assertChecksumDownloadPolicy(
+      { requireChecksum, expectedSha256: args.expectedSha256 },
+      "setup_engine"
+    );
     const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,

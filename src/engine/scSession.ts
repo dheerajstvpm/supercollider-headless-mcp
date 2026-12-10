@@ -6,7 +6,12 @@ import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertSafeSclangCode, isUnsafeSclangAllowed, SecurityCapabilityFlags } from "../utils/sclangSecurity.js";
+import {
+  assertSafeSclangCode,
+  getAllowedScoreCommands,
+  isUnsafeSclangAllowed,
+  SecurityCapabilityFlags
+} from "../utils/sclangSecurity.js";
 
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
@@ -497,9 +502,10 @@ export interface BuildRenderScriptParams {
   memSize: number;
   numWireBufs: number;
   enforceSafeScore: boolean;
+  extraAllowedScoreCmds?: string[];
 }
 
-/** Build the NRT/realtime audio export script with runtime OSC allowlist validation. */
+/** Build the NRT/realtime audio export script with strict OSC allowlist and completion-message validation. */
 export function buildRenderScript(params: BuildRenderScriptParams): string {
   const {
     sclangOutPath,
@@ -513,8 +519,15 @@ export function buildRenderScript(params: BuildRenderScriptParams): string {
     escapedCode,
     memSize,
     numWireBufs,
-    enforceSafeScore
+    enforceSafeScore,
+    extraAllowedScoreCmds = []
   } = params;
+
+  const extraScoreCmdEntries = extraAllowedScoreCmds
+    .map(c => c.trim().replace(/^\/+/, ""))
+    .filter(c => /^[A-Za-z_][A-Za-z0-9_]*$/.test(c))
+    .map(c => `, \\${c}`)
+    .join("");
 
   return `
 var filePath = "${sclangOutPath}";
@@ -531,31 +544,71 @@ var allowedScoreCmds = IdentitySet[
   \\n_free, \\n_run, \\n_set, \\n_setn, \\n_fill, \\n_map, \\n_mapn, \\n_mapa, \\n_mapan, \\n_before, \\n_after, \\n_order,
   \\s_new, \\d_recv, \\d_free, \\d_freeAll,
   \\b_alloc, \\b_free, \\b_zero, \\b_set, \\b_setn, \\b_fill, \\b_gen,
-  \\c_set, \\c_setn, \\c_fill, \\p_new
+  \\c_set, \\c_setn, \\c_fill, \\p_new${extraScoreCmdEntries}
 ];
+var isScalarOscArg = { |val|
+  val.isNil or: { val == true } or: { val == false } or: { val.isKindOf(SimpleNumber) } or: { val.isString } or: { val.isKindOf(Symbol) } or: { val.isKindOf(Char) }
+};
+var validateScoreMsg;
+validateScoreMsg = { |msg, depth = 0|
+  var cmd, cmdSym;
+  if (depth > 4) {
+    Error("Security policy blocked NRT Score: nested OSC completion message depth exceeded limit (4).").throw;
+  };
+  if (msg.isKindOf(SequenceableCollection).not or: { msg.isString } or: { msg.isKindOf(RawArray) } or: { msg.isEmpty }) {
+    Error("Security policy blocked NRT Score: malformed OSC message (expected non-empty Array starting with an OSC command).").throw;
+  };
+  if (msg[0].isKindOf(String).not and: { msg[0].isKindOf(Symbol).not }) {
+    Error("Security policy blocked NRT Score: invalid OSC command type (" ++ msg[0].class.name ++ "). Expected String or Symbol.").throw;
+  };
+  cmd = msg[0].asString;
+  if (cmd.beginsWith("/")) { cmd = cmd.drop(1); };
+  cmdSym = cmd.asSymbol;
+  if (allowedScoreCmds.includes(cmdSym).not) {
+    Error("Security policy blocked NRT Score OSC command '" ++ msg[0].asString ++ "' (not in NRT allowlist). To allow it in trusted environments, add '" ++ cmd ++ "' to SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS in your MCP server env or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
+  };
+  if (cmdSym == \\d_recv) {
+    if (msg.size < 2 or: { msg.size > 3 }) {
+      Error("Security policy blocked NRT Score: \\\\d_recv requires 1 or 2 arguments (SynthDef bytes and optional validated completion message).").throw;
+    };
+    if (msg[1].isKindOf(Int8Array).not) {
+      Error("Security policy blocked NRT Score: \\\\d_recv first argument must be compiled SynthDef Int8Array bytes.").throw;
+    };
+    if (msg.size == 3 and: { msg[2].notNil }) {
+      if (msg[2].isKindOf(RawArray)) {
+        Error("Security policy blocked NRT Score: raw OSC completion-message blobs (" ++ msg[2].class.name ++ ") are disallowed in \\\\d_recv. Pass a nested command Array with an allowlisted OSC command or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
+      };
+      validateScoreMsg.value(msg[2], depth + 1);
+    };
+  } {
+    if (msg.size > 1) {
+      (1 .. (msg.size - 1)).do { |idx|
+        var arg = msg[idx];
+        if (isScalarOscArg.value(arg).not) {
+          if (arg.isKindOf(RawArray)) {
+            Error("Security policy blocked NRT Score: raw OSC blob (" ++ arg.class.name ++ ") in '" ++ msg[0].asString ++ "' is disallowed. Pass a nested command Array with an allowlisted OSC command or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
+          };
+          if (arg.isKindOf(SequenceableCollection)) {
+            validateScoreMsg.value(arg, depth + 1);
+          } {
+            Error("Security policy blocked NRT Score: unsupported OSC argument type '" ++ arg.class.name ++ "' in '" ++ msg[0].asString ++ "'.").throw;
+          };
+        };
+      };
+    };
+  };
+};
 var validateScoreMsgs = { |scoreArray|
   if (enforceSafeScore) {
-    if (scoreArray.isKindOf(SequenceableCollection).not) {
+    if (scoreArray.isKindOf(SequenceableCollection).not or: { scoreArray.isString } or: { scoreArray.isKindOf(RawArray) }) {
       Error("Security policy blocked NRT Score: invalid score array").throw;
     };
     scoreArray.do { |bundle|
-      if (bundle.isKindOf(SequenceableCollection).not or: { bundle.size < 2 }) {
+      if (bundle.isKindOf(SequenceableCollection).not or: { bundle.isString } or: { bundle.isKindOf(RawArray) } or: { bundle.size < 2 }) {
         Error("Security policy blocked NRT Score: malformed OSC bundle").throw;
       };
       (1 .. (bundle.size - 1)).do { |idx|
-        var msg = bundle[idx];
-        var cmd;
-        if (msg.isKindOf(SequenceableCollection).not or: { msg.isEmpty }) {
-          Error("Security policy blocked NRT Score: malformed OSC message").throw;
-        };
-        if (msg[0].isKindOf(String).not and: { msg[0].isKindOf(Symbol).not }) {
-          Error("Security policy blocked NRT Score: invalid OSC command type").throw;
-        };
-        cmd = msg[0].asString;
-        if (cmd.beginsWith("/")) { cmd = cmd.drop(1); };
-        if (allowedScoreCmds.includes(cmd.asSymbol).not) {
-          Error("Security policy blocked NRT Score OSC command: " ++ msg[0].asString).throw;
-        };
+        validateScoreMsg.value(bundle[idx], 0);
       };
     };
   };
@@ -854,7 +907,8 @@ export class SCSession extends EventEmitter {
         env,
         cwd: this.runtime.scDir,
         stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true
+        windowsHide: true,
+        detached: process.platform !== "win32"
       });
 
       let startupSettled = false;
@@ -870,11 +924,7 @@ export class SCSession extends EventEmitter {
           this.booted = false;
           this.activeMarker = null;
           if (proc) {
-            try {
-              proc.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
+            this.killProcessTree(proc);
           }
           reject(new Error("sclang startup timeout"));
         }
@@ -1059,6 +1109,35 @@ export class SCSession extends EventEmitter {
     return run;
   }
 
+  private killProcessTree(proc: ChildProcess): void {
+    const pid = proc.pid;
+    if (process.platform === "win32" && pid !== undefined) {
+      try {
+        const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+          detached: true
+        });
+        killer.on("error", () => {});
+        killer.unref();
+      } catch {
+        // ignore fallback below
+      }
+    } else if (process.platform !== "win32" && pid !== undefined) {
+      try {
+        process.kill(-pid, "SIGKILL");
+        return;
+      } catch {
+        // fall through to direct kill
+      }
+    }
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+
   /**
    * Probe sclang after an evaluation timeout; if a synchronous infinite loop
    * leaves it unresponsive to CmdPeriod.run, terminate it so future calls reboot cleanly.
@@ -1072,13 +1151,9 @@ export class SCSession extends EventEmitter {
       this.sclang = null;
       this.booted = false;
       this.activeMarker = null;
-      this.pushLog("internal", "[recovery] Terminating unresponsive sclang process after evaluation timeout.");
+      this.pushLog("internal", "[recovery] Terminating unresponsive sclang process tree after evaluation timeout.");
       if (proc) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        this.killProcessTree(proc);
       }
     }
   }
@@ -1269,7 +1344,8 @@ export class SCSession extends EventEmitter {
       escapedCode,
       memSize,
       numWireBufs,
-      enforceSafeScore: !isUnsafeSclangAllowed()
+      enforceSafeScore: !isUnsafeSclangAllowed(),
+      extraAllowedScoreCmds: getAllowedScoreCommands()
     });
 
     const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
@@ -1347,11 +1423,7 @@ export class SCSession extends EventEmitter {
       }
       await new Promise(resolve => setTimeout(resolve, 300));
       if (!proc.killed) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        this.killProcessTree(proc);
       }
       this.sclang = null;
       this.booted = false;
