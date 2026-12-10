@@ -255,7 +255,7 @@ export async function verifyArchiveIntegrity(
   if (!checksumAsset?.browser_download_url) {
     if (requireChecksum) {
       throw new Error(
-        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured. Provide expectedSha256, install SuperCollider locally, or pass requireChecksum: false / set SUPERCOLLIDER_REQUIRE_CHECKSUM=false to permit unverified HTTPS download.`
+        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured. Provide expectedSha256, install SuperCollider locally, or set SUPERCOLLIDER_REQUIRE_CHECKSUM=false to permit unverified HTTPS download.`
       );
     }
     return {
@@ -301,27 +301,56 @@ export function validateTarEntries(listingOutput: string): void {
   }
 }
 
+function extractTarVerboseEntryPath(left: string): string {
+  const parts = left.trim().split(/\s+/);
+  if (parts.length >= 6) {
+    return parts.slice(5).join(" ");
+  }
+  return parts.pop() ?? "";
+}
+
+function assertNoSymlinkAncestor(entryPath: string, symlinkEntries: Set<string>): void {
+  const normalized = posix.normalize(entryPath.replace(/\\/g, "/")).replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized === ".") return;
+  const segments = normalized.split("/").filter(Boolean);
+  let prefix = "";
+  for (let i = 0; i < segments.length - 1; i++) {
+    prefix = prefix ? `${prefix}/${segments[i]}` : segments[i]!;
+    if (symlinkEntries.has(prefix)) {
+      throw new Error(`Refusing tar archive entry traversing symlink '${prefix}': ${entryPath}`);
+    }
+  }
+}
+
 export function validateTarVerboseEntries(verboseOutput: string): void {
   const lines = verboseOutput.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const symlinkEntries = new Set<string>();
   for (const line of lines) {
     if (line.startsWith("h")) {
       throw new Error(`Refusing tar archive entry with hardlink: ${line}`);
     }
     if (line.startsWith("l")) {
-      const arrowIdx = line.lastIndexOf(" -> ");
-      if (arrowIdx === -1) {
-        throw new Error(`Refusing malformed tar symlink entry: ${line}`);
+      const firstArrow = line.indexOf(" -> ");
+      const lastArrow = line.lastIndexOf(" -> ");
+      if (firstArrow === -1 || firstArrow !== lastArrow) {
+        throw new Error(`Refusing malformed or ambiguous tar symlink entry: ${line}`);
       }
-      const left = line.slice(0, arrowIdx).trim();
-      const target = line.slice(arrowIdx + 4).trim();
-      const entryPath = left.split(/\s+/).pop() ?? "";
-      if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target)) {
+      const left = line.slice(0, firstArrow).trim();
+      const target = line.slice(firstArrow + 4).trim();
+      const entryPath = extractTarVerboseEntryPath(left);
+      if (!entryPath || !target || target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) {
         throw new Error(`Refusing tar archive symlink with absolute target: ${entryPath} -> ${target}`);
       }
-      const joined = posix.normalize(posix.join(posix.dirname(entryPath), target));
-      if (joined === ".." || joined.startsWith("../")) {
+      assertNoSymlinkAncestor(entryPath, symlinkEntries);
+      const normalizedEntry = posix.normalize(entryPath.replace(/\\/g, "/")).replace(/^\/+|\/+$/g, "");
+      const joined = posix.normalize(posix.join(posix.dirname(normalizedEntry), target.replace(/\\/g, "/")));
+      if (joined === ".." || joined.startsWith("../") || joined.startsWith("/")) {
         throw new Error(`Refusing tar archive symlink escaping archive root: ${entryPath} -> ${target}`);
       }
+      symlinkEntries.add(normalizedEntry);
+    } else {
+      const entryPath = extractTarVerboseEntryPath(line);
+      assertNoSymlinkAncestor(entryPath, symlinkEntries);
     }
   }
 }

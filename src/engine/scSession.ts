@@ -297,6 +297,7 @@ ${inDeviceLine}
 ~mcpLimiterEnabled = ${enableLimiter ? "true" : "false"};
 ~mcpLimiterThreshold = ${limiterThreshold};
 ~mcpBuffers = IdentityDictionary.new;
+~mcpAuthorizedBufferPaths = IdentityDictionary.new;
 ~mcpMidiOut = IdentityDictionary.new;
 
 s.waitForBoot({
@@ -649,7 +650,11 @@ s.waitForBoot({
                 };
               };
               s.cachedBuffersDo { |buf|
-                if (buf.path.notNil) {
+                if (buf.path.notNil and: {
+                  enforceSafeScore.not or: {
+                    ~mcpAuthorizedBufferPaths.notNil and: { ~mcpAuthorizedBufferPaths[buf.bufnum] == buf.path }
+                  }
+                }) {
                   msgs = msgs.add([0.0, [\\b_allocRead, buf.bufnum, buf.path]]);
                 };
               };

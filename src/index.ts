@@ -61,6 +61,7 @@ import {
 import {
   assertSafeSclangCode,
   isHostCapabilityAuthorized,
+  isUnverifiedDownloadAuthorized,
   setSessionSecurityCapabilities
 } from "./utils/sclangSecurity.js";
 
@@ -828,6 +829,11 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     }
 
     const requireChecksum = args.requireChecksum ?? true;
+    if (!requireChecksum && !args.expectedSha256 && !isUnverifiedDownloadAuthorized()) {
+      throw new Error(
+        "Security policy blocked setup_engine: 'requireChecksum: false' requires host environment authorization (set SUPERCOLLIDER_REQUIRE_CHECKSUM=false or SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true, or provide expectedSha256)."
+      );
+    }
     const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,

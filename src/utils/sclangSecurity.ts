@@ -7,6 +7,14 @@
 
 export type SecurityCapability = "osc" | "quarks" | "hid" | "score";
 
+export function isUnverifiedDownloadAuthorized(): boolean {
+  if (isUnsafeSclangAllowed()) {
+    return true;
+  }
+  const val = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"]?.trim().toLowerCase();
+  return val === "0" || val === "false";
+}
+
 export interface SecurityCapabilityFlags {
   allowOSC?: boolean;
   allowQuarks?: boolean;
@@ -74,7 +82,7 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
   },
   {
     label: "Archive, History, file-parsing, or path-standardization method",
-    pattern: /\b(writeArchive|readArchive|loadArchive|writeTextArchive|readTextArchive|writeBinaryArchive|readBinaryArchive|asTextArchive|asBinaryArchive|standardizePath|realPath|absolutePath|pathMatch|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile)\b|\.\s*mkdir\b|\bmkdir\s*\(/
+    pattern: /\b(writeArchive|readArchive|loadArchive|writeTextArchive|readTextArchive|writeBinaryArchive|readBinaryArchive|asTextArchive|asBinaryArchive|standardizePath|realPath|absolutePath|pathMatch|saveCS|loadCS|saveStory|loadStory|parseYAMLFile|parseJSONFile|cachedBuffersDo)\b|\.\s*(mkdir|path_)\b|\b(mkdir|path_)\s*\(|\.\s*path\s*=(?!=)/
   },
   {
     label: "Direct disk read/write method (.read/.write)",
@@ -90,8 +98,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     capability: "quarks"
   },
   {
-    label: "Unconstrained audio/SynthDef file write primitive",
-    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|writeOnce|Recorder)\b|\.\s*(record|store)\b|\b(record|store)\s*\(/
+    label: "Unconstrained audio/SynthDef/Score file write primitive",
+    pattern: /\b(writeDefFile|prepareForRecord|recordNRT|recordNRTThen|writeOnce|Recorder|saveToFile|writeOSCFile|writeFromFile)\b|\.\s*(record|store)\b|\b(record|store)\s*\(/
   },
   {
     label: "Score live OSC bundle playback outside offline NRT export",
@@ -109,8 +117,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     capability: "osc"
   },
   {
-    label: "Server OSC filesystem command (b_read/b_write/d_load)",
-    pattern: /\b(b_read|b_readChannel|b_allocRead|b_allocReadChannel|b_write|d_load|d_loadDir)\b/
+    label: "Server OSC filesystem command (b_read/b_write/d_load/loadDirectory)",
+    pattern: /\b(b_read|b_readChannel|b_allocRead|b_allocReadChannel|b_write|d_load|d_loadDir|loadDirectory)\b/
   },
   {
     label: "Hardware I/O primitive (SerialPort/HID)",
@@ -130,8 +138,8 @@ const BLOCKED_SCLANG_RULES: BlockedRule[] = [
     pattern: /\b(Server|Score)\s*\.\s*program\b|\.\s*program\s*=|\bprogram_\s*\(/
   },
   {
-    label: "Main lifecycle/file/OS control",
-    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(/
+    label: "Main/Server/process lifecycle or OS control",
+    pattern: /\bMain\s*\.\s*(recompile|shutdown|open|openTextFile)\b|\b(recompile|shutdown|prHalt|crash|openTextFile|openOS)\b|\bopen\s*\(|\.\s*(exit|quit)\b|\b(exit|quit)\s*\(/
   },
   {
     label: "Platform directory or process control",

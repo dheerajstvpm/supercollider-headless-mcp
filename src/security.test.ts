@@ -329,7 +329,20 @@ describe("sclangSecurity", () => {
       `("mcp" ++ "Limiter").asSymbol.envirGet;`,
       `("mcp" ++ "Ready").asSymbol.envirPut(false);`,
       `1.prHalt;`,
-      `1.crash;`
+      `1.crash;`,
+      `0.exit;`,
+      `exit(0);`,
+      `s.quit;`,
+      `quit(s);`,
+      `s.loadDirectory("/tmp/evil");`,
+      `Buffer.alloc(s, 1024, 1).path_("/etc/passwd");`,
+      `b.path = "/etc/passwd";`,
+      `path_(b, "/etc/passwd");`,
+      `s.cachedBuffersDo({ |b| b });`,
+      `Score([[0.0, [\\s_new, \\kick, 1000]]]).saveToFile("/tmp/evil.txt");`,
+      `Score([[0.0, [\\s_new, \\kick, 1000]]]).writeOSCFile("/tmp/evil.osc");`,
+      `Score.writeFromFile("/etc/passwd", "/tmp/evil.osc");`,
+      `Score.recordNRTThen([], "/tmp/a.osc", "/tmp/a.wav");`
     ];
 
     for (const snippet of bypassSnippets) {
@@ -341,6 +354,18 @@ describe("sclangSecurity", () => {
     );
     assert.throws(
       () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`, "export_wav", { allowScore: true }),
+      /Security policy blocked/
+    );
+    assert.throws(
+      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).saveToFile("/tmp/pwn.txt");`, "export_wav", { allowScore: true }),
+      /Security policy blocked/
+    );
+    assert.throws(
+      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).writeOSCFile("/tmp/pwn.osc");`, "export_wav", { allowScore: true }),
+      /Security policy blocked/
+    );
+    assert.throws(
+      () => assertSafeSclangCode(`Score.writeFromFile("/etc/passwd", "/tmp/pwn.osc");`, "export_wav", { allowScore: true }),
       /Security policy blocked/
     );
 
@@ -355,7 +380,8 @@ describe("sclangSecurity", () => {
 
     const safeSnippets = [
       `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0, exit=0, quit=0, path=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
+      `if (buf.path == "kick.wav") { buf.bufnum };`,
       `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
       `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
       `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
@@ -448,6 +474,13 @@ describe("capability escalation and env isolation", () => {
         assert.equal(res.isError, true);
         assert.match(res.content[0].text, /Security policy blocked setup_engine/);
       }
+
+      const unverifiedRes = await rpc("tools/call", {
+        name: "setup_engine",
+        arguments: { requireChecksum: false }
+      });
+      assert.equal(unverifiedRes.isError, true);
+      assert.match(unverifiedRes.content[0].text, /Security policy blocked setup_engine/);
     } finally {
       child.stdin.end();
       child.kill();
@@ -503,6 +536,27 @@ describe("provisioner security", () => {
     assert.throws(
       () => validateTarVerboseEntries("hrwxr-xr-x 0/0 0 2024-01-01 00:00 SuperCollider/evil link to /etc/passwd\n"),
       /hardlink/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 a/b -> ..\n-rw-r--r-- 0/0 5 2024-01-01 00:00 a/b/evil\n"
+        ),
+      /traversing symlink/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 a/b -> ..\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 a/b/esc -> ../..\n"
+        ),
+      /traversing symlink/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/a -> b -> c\n"
+        ),
+      /ambiguous tar symlink/
     );
   });
 
@@ -746,6 +800,7 @@ describe("SCSession evaluation isolation & buffer cap", () => {
     assert.ok(script.includes("var enforceSafeScore = true;"));
     assert.ok(script.includes("validateScoreMsgs.value(userResult.score);"));
     assert.ok(script.includes("validateScoreMsgs.value(patScore.score);"));
+    assert.ok(script.includes("~mcpAuthorizedBufferPaths[buf.bufnum] == buf.path"));
     assert.ok(script.includes('errMsg.contains("Security policy blocked")'));
     assert.ok(!script.includes("allowedScoreCmds = IdentitySet[\n  \\b_write"));
   });
