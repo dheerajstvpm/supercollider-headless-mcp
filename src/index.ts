@@ -975,6 +975,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
         running: false,
         booted: false,
         status: null,
+        mcpVersion: PKG_VERSION,
         message: "SuperCollider engine is stopped. It starts automatically on any music/synthesis prompt or setup_engine call."
       });
     }
@@ -984,7 +985,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     return {
       content: [{
         type: "text",
-        text: JSON.stringify({ success: true, running: true, status }, null, 2)
+        text: JSON.stringify({ success: true, running: true, status, mcpVersion: PKG_VERSION }, null, 2)
       }]
     };
   }
