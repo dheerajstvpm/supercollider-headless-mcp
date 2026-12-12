@@ -23,7 +23,9 @@ import {
   assertSafeAudioDeviceName
 } from "../dist/utils/sclangSecurity.js";
 import {
+  assertNoEscapingSymlinks,
   downloadGitHubAssetBuffer,
+  MAX_CHECKSUM_ASSET_BYTES,
   resolveArchiveChecksumPlan,
   validateGitHubAssetUrl,
   parseSha256FromText,
@@ -344,11 +346,64 @@ describe("provisioner security", () => {
         ),
       /ambiguous tar symlink/
     );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/a/hop -> ..\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/b/escape -> ../a/hop/../..\n"
+        ),
+      /escaping archive root/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/b/escape -> ../a/hop/../..\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/a/hop -> ..\n"
+        ),
+      /escaping archive root/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 a -> b\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 b -> a\n"
+        ),
+      /depth limit/
+    );
+  });
+
+  it("blocks multi-hop escaping symlink chains on disk in assertNoEscapingSymlinks", (t) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-symchain-"));
+    const stageDir = join(tempRoot, "stage");
+    mkdirSync(join(stageDir, "SuperCollider", "a"), { recursive: true });
+    mkdirSync(join(stageDir, "SuperCollider", "b"), { recursive: true });
+    try {
+      try {
+        symlinkSync("..", join(stageDir, "SuperCollider", "a", "hop"), process.platform === "win32" ? "junction" : "dir");
+        symlinkSync("../a/hop/../..", join(stageDir, "SuperCollider", "b", "escape"), process.platform === "win32" ? "junction" : "dir");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          t.skip("Symlink/junction creation not permitted in this sandbox environment");
+          return;
+        }
+        throw err;
+      }
+
+      assert.throws(() => assertNoEscapingSymlinks(stageDir), /escaping runtime directory/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it("validates zip entries against path traversal, absolute paths, symlinks, entry-count mismatches, and LFH mismatches", () => {
     const buildZipBuffer = (
-      entries: Array<{ name: string; lfhName?: string; hostOs?: number; externalAttrs?: number }>,
+      entries: Array<{
+        name: string;
+        lfhName?: string;
+        hostOs?: number;
+        externalAttrs?: number;
+        lfhOffsetOverride?: number;
+        lfhSigOverride?: number;
+        uncompressedSizeOverride?: number;
+        extraBuf?: Buffer;
+      }>,
       overrides: { totalEntries?: number; diskEntries?: number; extraCdBytes?: number } = {}
     ) => {
       const lfhChunks: Buffer[] = [];
@@ -357,21 +412,25 @@ describe("provisioner security", () => {
       for (const entry of entries) {
         const lfhNameBuf = Buffer.from(entry.lfhName ?? entry.name, "utf-8");
         const lfh = Buffer.alloc(30 + lfhNameBuf.length, 0);
-        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt32LE(entry.lfhSigOverride ?? 0x04034b50, 0);
         lfh.writeUInt16LE(20, 4);
         lfh.writeUInt16LE(lfhNameBuf.length, 26);
         lfhNameBuf.copy(lfh, 30);
         lfhChunks.push(lfh);
 
         const nameBuf = Buffer.from(entry.name, "utf-8");
-        const hdr = Buffer.alloc(46 + nameBuf.length, 0);
+        const extraBuf = entry.extraBuf ?? Buffer.alloc(0);
+        const hdr = Buffer.alloc(46 + nameBuf.length + extraBuf.length, 0);
         hdr.writeUInt32LE(0x02014b50, 0);
         hdr.writeUInt16LE(((entry.hostOs ?? 0) << 8) | 20, 4);
         hdr.writeUInt16LE(20, 6);
+        hdr.writeUInt32LE(entry.uncompressedSizeOverride ?? 0, 24);
         hdr.writeUInt16LE(nameBuf.length, 28);
+        hdr.writeUInt16LE(extraBuf.length, 30);
         hdr.writeUInt32LE(entry.externalAttrs ?? 0, 38);
-        hdr.writeUInt32LE(lfhOffset, 42);
+        hdr.writeUInt32LE(entry.lfhOffsetOverride ?? lfhOffset, 42);
         nameBuf.copy(hdr, 46);
+        extraBuf.copy(hdr, 46 + nameBuf.length);
         cdChunks.push(hdr);
 
         lfhOffset += lfh.length;
@@ -429,9 +488,72 @@ describe("provisioner security", () => {
         ),
       /Local File Header mismatch/
     );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt", lfhOffsetOverride: 999999 }])
+        ),
+      /out-of-bounds Local File Header/
+    );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt", lfhSigOverride: 0xdeadbeef }])
+        ),
+      /malformed zip Local File Header signature/
+    );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt", uncompressedSizeOverride: 0xffffffff }])
+        ),
+      /Zip64 Central Directory entry/
+    );
+    const zip64Extra = Buffer.alloc(12, 0);
+    zip64Extra.writeUInt16LE(0x0001, 0);
+    zip64Extra.writeUInt16LE(8, 2);
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt", extraBuf: zip64Extra }])
+        ),
+      /Zip64 extra field/
+    );
   });
 
-  it("checks checksum plan before download and enforces download size limits", async () => {
+  it("enforces host-pinned SUPERCOLLIDER_EXPECTED_SHA256 precedence and scoped sc3-plugins pin", () => {
+    const prevScSha = process.env["SUPERCOLLIDER_EXPECTED_SHA256"];
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    try {
+      process.env["SUPERCOLLIDER_EXPECTED_SHA256"] = shaA;
+      assert.throws(
+        () => resolveArchiveChecksumPlan([], "SuperCollider.zip", { expectedSha256: shaB }, "setup_engine"),
+        /conflicts with host-pinned SUPERCOLLIDER_EXPECTED_SHA256/
+      );
+      assert.throws(
+        () => assertChecksumDownloadPolicy({ expectedSha256: shaB }, "setup_engine"),
+        /conflicts with host-pinned SUPERCOLLIDER_EXPECTED_SHA256/
+      );
+
+      const pinnedPlan = resolveArchiveChecksumPlan([], "SuperCollider.zip", {}, "setup_engine");
+      assert.equal(pinnedPlan.configuredSha, shaA);
+
+      // Runtime pin does not override sc3-plugins when scoped to SC3_PLUGINS_EXPECTED_SHA256
+      const sc3Plan = resolveArchiveChecksumPlan(
+        [],
+        "sc3-plugins.zip",
+        { expectedSha256: shaB, expectedShaEnvVar: "SC3_PLUGINS_EXPECTED_SHA256" },
+        "install_sc3_plugins"
+      );
+      assert.equal(sc3Plan.configuredSha, shaB);
+    } finally {
+      if (prevScSha === undefined) delete process.env["SUPERCOLLIDER_EXPECTED_SHA256"];
+      else process.env["SUPERCOLLIDER_EXPECTED_SHA256"] = prevScSha;
+    }
+  });
+
+  it("checks checksum plan before download and enforces download and checksum-asset size limits", async () => {
     assert.throws(
       () => resolveArchiveChecksumPlan([], "SuperCollider.zip", { requireChecksum: true }, "test"),
       /Checksum verification required/
@@ -470,6 +592,21 @@ describe("provisioner security", () => {
             5000,
             "/supercollider/supercollider/",
             1024
+          ),
+        /exceeding size limit/
+      );
+
+      globalThis.fetch = async () =>
+        new Response("x", { status: 200, headers: { "content-length": String(MAX_CHECKSUM_ASSET_BYTES + 1) } });
+      await assert.rejects(
+        () =>
+          verifyArchiveIntegrity(
+            [{
+              name: "SuperCollider.zip.sha256",
+              browser_download_url: "https://objects.githubusercontent.com/assets/SuperCollider.zip.sha256"
+            }],
+            "SuperCollider.zip",
+            Buffer.from("payload")
           ),
         /exceeding size limit/
       );

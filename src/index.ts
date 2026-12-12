@@ -986,35 +986,49 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
     };
   }
 
+  private async fetchNpmRegistryJson<T>(initialUrl: string): Promise<T> {
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop <= 5; hop++) {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "registry.npmjs.org") {
+        throw new Error(`Refusing unexpected npm registry URL: ${currentUrl}`);
+      }
+      const response = await fetch(currentUrl, {
+        headers: { "Accept": "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) {
+          throw new Error(`npm registry redirect (${response.status}) missing Location header`);
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(`npm registry error: ${response.status}`);
+      }
+      return await response.json() as T;
+    }
+    throw new Error(`Too many redirects while fetching ${initialUrl}`);
+  }
+
   private async handleCheckUpdates(args: z.infer<typeof CHECK_UPDATES_SCHEMA>) {
     const packageName = "supercollider-headless-mcp";
     const currentVersion = PKG_VERSION;
 
     try {
       const url = `https://registry.npmjs.org/${packageName}/latest`;
-      const response = await fetch(url, {
-        headers: { "Accept": "application/json" },
-        redirect: "follow",
-        signal: AbortSignal.timeout(10_000)
-      });
-
-      if (!response.ok) {
-        throw new Error(`npm registry error: ${response.status}`);
-      }
-
-      const data = await response.json() as { version: string; dist: { tarball: string }; time: { modified: string } };
+      const data = await this.fetchNpmRegistryJson<{ version: string; dist: { tarball: string }; time: { modified: string } }>(url);
       const latestVersion = data.version;
 
       // Also check for pre-release if requested
       let latestPrerelease = null;
       if (args.includePrerelease) {
         const allUrl = `https://registry.npmjs.org/${packageName}`;
-        const allResponse = await fetch(allUrl, {
-          headers: { "Accept": "application/json" },
-          signal: AbortSignal.timeout(10_000)
-        });
-        if (allResponse.ok) {
-          const allData = await allResponse.json() as { versions: Record<string, any>; "dist-tags": Record<string, string> };
+        try {
+          const allData = await this.fetchNpmRegistryJson<{ versions: Record<string, any>; "dist-tags": Record<string, string> }>(allUrl);
           const versions = Object.keys(allData.versions).sort((a, b) => {
             // Simple semver comparison
             const pa = a.split('.').map(Number);
@@ -1027,6 +1041,8 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
             return 0;
           });
           latestPrerelease = versions[versions.length - 1];
+        } catch {
+          // ignore optional prerelease lookup failure
         }
       }
 

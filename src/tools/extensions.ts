@@ -249,7 +249,8 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
       {
         expectedSha256: args.expectedSha256,
         requireChecksum: args.requireChecksum ?? true,
-        allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
+        allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX,
+        expectedShaEnvVar: "SC3_PLUGINS_EXPECTED_SHA256"
       },
       `install_sc3_plugins (${archiveName})`
     );
@@ -259,7 +260,8 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, {
       expectedSha256: args.expectedSha256,
       requireChecksum: args.requireChecksum ?? true,
-      allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
+      allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX,
+      expectedShaEnvVar: "SC3_PLUGINS_EXPECTED_SHA256"
     });
 
     const archivePath = join(stageDir, archiveName);

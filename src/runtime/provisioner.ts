@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
-import { assertChecksumDownloadPolicy } from "../utils/sclangSecurity.js";
+import { assertChecksumDownloadPolicy, resolvePinnedExpectedSha256 } from "../utils/sclangSecurity.js";
 
 function getPlatform(): string {
   return platform;
@@ -32,6 +32,7 @@ export interface ProvisionOptions {
   expectedSha256?: string;
   requireChecksum?: boolean;
   allowedRepoPrefix?: string;
+  expectedShaEnvVar?: string;
 }
 
 const RUNTIME_BASE = join(homedir(), ".supercollider-mcp", "runtime");
@@ -42,7 +43,9 @@ const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
   "github-releases.githubusercontent.com"
 ]);
 const MAX_REDIRECT_HOPS = 5;
+const MAX_SYMLINK_CHAIN_DEPTH = 32;
 export const MAX_ARCHIVE_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const MAX_CHECKSUM_ASSET_BYTES = 1024 * 1024;
 export const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
 
 export function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
@@ -128,20 +131,76 @@ function extractSafeArchiveName(assetUrl: string, plt: string): string {
   return name;
 }
 
-export function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir): void {
-  const resolvedRoot = resolve(rootDir);
+function isWithinDir(resolvedRoot: string, candidate: string): boolean {
+  const rel = relative(resolvedRoot, candidate);
+  if (rel === "") return true;
+  if (isAbsolute(rel)) return false;
+  return rel.split(/[\\/]/)[0] !== "..";
+}
+
+function lstatIfExists(targetPath: string) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function resolveContainedSymlinkTarget(
+  resolvedRoot: string,
+  startDir: string,
+  target: string,
+  symlinkPath: string,
+  depth: number = 0
+): string {
+  if (depth > MAX_SYMLINK_CHAIN_DEPTH) {
+    throw new Error(`Refusing symlink chain exceeding depth limit (${MAX_SYMLINK_CHAIN_DEPTH}): ${symlinkPath}`);
+  }
+  if (!target || isAbsolute(target) || target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) {
+    throw new Error(`Refusing symlink escaping runtime directory: ${symlinkPath} -> ${target}`);
+  }
+
+  let current = resolve(startDir);
+  if (!isWithinDir(resolvedRoot, current)) {
+    throw new Error(`Refusing symlink escaping runtime directory: ${symlinkPath} -> ${target}`);
+  }
+
+  for (const seg of target.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (current === resolvedRoot) {
+        throw new Error(`Refusing symlink escaping runtime directory: ${symlinkPath} -> ${target}`);
+      }
+      current = dirname(current);
+      if (!isWithinDir(resolvedRoot, current)) {
+        throw new Error(`Refusing symlink escaping runtime directory: ${symlinkPath} -> ${target}`);
+      }
+      continue;
+    }
+
+    current = join(current, seg);
+    const st = lstatIfExists(current);
+    if (st?.isSymbolicLink()) {
+      const nestedTarget = readlinkSync(current);
+      current = resolveContainedSymlinkTarget(resolvedRoot, dirname(current), nestedTarget, symlinkPath, depth + 1);
+    }
+  }
+
+  return current;
+}
+
+export function assertNoEscapingSymlinks(rootDir: string, currentDir: string = rootDir, resolvedRoot: string = resolve(rootDir)): void {
   const entries = readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = join(currentDir, entry.name);
     if (entry.isSymbolicLink()) {
       const target = readlinkSync(fullPath);
-      const resolvedTarget = resolve(dirname(fullPath), target);
-      const rel = relative(resolvedRoot, resolvedTarget);
-      if (rel === ".." || rel.startsWith("..") && rel.split(/[\\/]/)[0] === ".." || isAbsolute(rel)) {
-        throw new Error(`Refusing symlink escaping runtime directory: ${fullPath} -> ${target}`);
-      }
+      resolveContainedSymlinkTarget(resolvedRoot, dirname(fullPath), target, fullPath, 0);
     } else if (entry.isDirectory()) {
-      assertNoEscapingSymlinks(resolvedRoot, fullPath);
+      assertNoEscapingSymlinks(resolvedRoot, fullPath, resolvedRoot);
     }
   }
 }
@@ -200,27 +259,23 @@ function findAssetUrl(assets: Array<{ name: string; browser_download_url: string
   return asset.browser_download_url;
 }
 
-export async function downloadGitHubAssetBuffer(
-  url: string,
-  timeoutMs: number = 300_000,
-  allowedRepoPrefix: string = "/supercollider/supercollider/",
-  maxBytes: number = MAX_ARCHIVE_DOWNLOAD_BYTES
+export async function readResponseBufferWithLimit(
+  response: Response,
+  maxBytes: number,
+  label: string = "download"
 ): Promise<Buffer> {
-  const response = await fetchGitHubAssetWithValidatedRedirects(url, timeoutMs, undefined, allowedRepoPrefix);
-  if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
-
   const contentLengthHeader = response.headers.get("content-length");
   if (contentLengthHeader) {
     const declaredBytes = Number(contentLengthHeader);
     if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
-      throw new Error(`Refusing archive download exceeding size limit (${declaredBytes} > ${maxBytes} bytes).`);
+      throw new Error(`Refusing ${label} exceeding size limit (${declaredBytes} > ${maxBytes} bytes).`);
     }
   }
 
   if (!response.body) {
     const buf = Buffer.from(await response.arrayBuffer());
     if (buf.length > maxBytes) {
-      throw new Error(`Refusing archive download exceeding size limit (${buf.length} > ${maxBytes} bytes).`);
+      throw new Error(`Refusing ${label} exceeding size limit (${buf.length} > ${maxBytes} bytes).`);
     }
     return buf;
   }
@@ -235,12 +290,23 @@ export async function downloadGitHubAssetBuffer(
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`Refusing archive download exceeding size limit (> ${maxBytes} bytes).`);
+        throw new Error(`Refusing ${label} exceeding size limit (> ${maxBytes} bytes).`);
       }
       chunks.push(Buffer.from(value));
     }
   }
   return Buffer.concat(chunks, totalBytes);
+}
+
+export async function downloadGitHubAssetBuffer(
+  url: string,
+  timeoutMs: number = 300_000,
+  allowedRepoPrefix: string = "/supercollider/supercollider/",
+  maxBytes: number = MAX_ARCHIVE_DOWNLOAD_BYTES
+): Promise<Buffer> {
+  const response = await fetchGitHubAssetWithValidatedRedirects(url, timeoutMs, undefined, allowedRepoPrefix);
+  if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
+  return await readResponseBufferWithLimit(response, maxBytes, "archive download");
 }
 
 export function resolveArchiveChecksumPlan(
@@ -255,11 +321,8 @@ export function resolveArchiveChecksumPlan(
 } {
   assertChecksumDownloadPolicy(options, contextLabel);
 
-  const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim().toLowerCase();
+  const configuredSha = resolvePinnedExpectedSha256(options, contextLabel);
   if (configuredSha) {
-    if (!/^[a-f0-9]{64}$/.test(configuredSha)) {
-      throw new Error("Invalid expected SHA-256 checksum: must be 64 hexadecimal characters.");
-    }
     return { configuredSha, requireChecksum: true };
   }
 
@@ -336,7 +399,12 @@ export async function verifyArchiveIntegrity(
     throw new Error(`Failed to download SHA-256 checksum asset ${plan.checksumAsset.name}: HTTP ${res.status}`);
   }
 
-  const text = await res.text();
+  const checksumBytes = await readResponseBufferWithLimit(
+    res,
+    MAX_CHECKSUM_ASSET_BYTES,
+    `checksum asset ${plan.checksumAsset.name}`
+  );
+  const text = checksumBytes.toString("utf-8");
   const expectedHex = parseSha256FromText(text, archiveName);
   if (!expectedHex) {
     throw new Error(`Checksum asset ${plan.checksumAsset.name} did not contain a valid SHA-256 entry for ${archiveName}`);
@@ -370,7 +438,7 @@ function extractTarVerboseEntryPath(left: string): string {
   return parts.pop() ?? "";
 }
 
-function assertNoSymlinkAncestor(entryPath: string, symlinkEntries: Set<string>): void {
+function assertNoSymlinkAncestor(entryPath: string, symlinkEntries: Map<string, string>): void {
   const normalized = posix.normalize(entryPath.replace(/\\/g, "/")).replace(/^\/+|\/+$/g, "");
   if (!normalized || normalized === ".") return;
   const segments = normalized.split("/").filter(Boolean);
@@ -383,9 +451,53 @@ function assertNoSymlinkAncestor(entryPath: string, symlinkEntries: Set<string>)
   }
 }
 
+function resolveTarTargetWithSymlinkMap(
+  entryPath: string,
+  startDir: string,
+  target: string,
+  symlinkMap: Map<string, string>,
+  depth: number = 0
+): string {
+  if (depth > MAX_SYMLINK_CHAIN_DEPTH) {
+    throw new Error(`Refusing tar archive symlink chain exceeding depth limit: ${entryPath} -> ${target}`);
+  }
+  const normalizedTarget = target.replace(/\\/g, "/");
+  if (!normalizedTarget || normalizedTarget.startsWith("/") || /^[A-Za-z]:/.test(normalizedTarget)) {
+    throw new Error(`Refusing tar archive symlink with absolute target: ${entryPath} -> ${target}`);
+  }
+
+  let parts = startDir && startDir !== "." ? startDir.split("/").filter(Boolean) : [];
+  for (const seg of normalizedTarget.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length === 0) {
+        throw new Error(`Refusing tar archive symlink escaping archive root: ${entryPath} -> ${target}`);
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(seg);
+    const prefix = parts.join("/");
+    const nestedTarget = symlinkMap.get(prefix);
+    if (nestedTarget !== undefined) {
+      const resolvedPrefix = resolveTarTargetWithSymlinkMap(
+        entryPath,
+        posix.dirname(prefix),
+        nestedTarget,
+        symlinkMap,
+        depth + 1
+      );
+      parts = resolvedPrefix && resolvedPrefix !== "." ? resolvedPrefix.split("/").filter(Boolean) : [];
+    }
+  }
+  return parts.join("/");
+}
+
 export function validateTarVerboseEntries(verboseOutput: string): void {
   const lines = verboseOutput.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-  const symlinkEntries = new Set<string>();
+  const symlinkEntries = new Map<string, string>();
+  const allEntryPaths: string[] = [];
+
   for (const line of lines) {
     if (line.startsWith("h")) {
       throw new Error(`Refusing tar archive entry with hardlink: ${line}`);
@@ -402,17 +514,24 @@ export function validateTarVerboseEntries(verboseOutput: string): void {
       if (!entryPath || !target || target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) {
         throw new Error(`Refusing tar archive symlink with absolute target: ${entryPath} -> ${target}`);
       }
-      assertNoSymlinkAncestor(entryPath, symlinkEntries);
       const normalizedEntry = posix.normalize(entryPath.replace(/\\/g, "/")).replace(/^\/+|\/+$/g, "");
       const joined = posix.normalize(posix.join(posix.dirname(normalizedEntry), target.replace(/\\/g, "/")));
       if (joined === ".." || joined.startsWith("../") || joined.startsWith("/")) {
         throw new Error(`Refusing tar archive symlink escaping archive root: ${entryPath} -> ${target}`);
       }
-      symlinkEntries.add(normalizedEntry);
+      symlinkEntries.set(normalizedEntry, target);
+      allEntryPaths.push(normalizedEntry);
     } else {
       const entryPath = extractTarVerboseEntryPath(line);
-      assertNoSymlinkAncestor(entryPath, symlinkEntries);
+      allEntryPaths.push(entryPath);
     }
+  }
+
+  for (const entryPath of allEntryPaths) {
+    assertNoSymlinkAncestor(entryPath, symlinkEntries);
+  }
+  for (const [entryPath, target] of symlinkEntries) {
+    resolveTarTargetWithSymlinkMap(entryPath, posix.dirname(entryPath), target, symlinkEntries, 0);
   }
 }
 
@@ -528,6 +647,7 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error("Refusing malformed zip Central Directory signature.");
     }
 
+    const compressedSize = zipBuffer.readUInt32LE(pos + 20);
     const uncompressedSize = zipBuffer.readUInt32LE(pos + 24);
     const fileNameLen = zipBuffer.readUInt16LE(pos + 28);
     const extraLen = zipBuffer.readUInt16LE(pos + 30);
@@ -535,15 +655,34 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     const externalAttrs = zipBuffer.readUInt32LE(pos + 38);
     const localHeaderOffset = zipBuffer.readUInt32LE(pos + 42);
 
+    if (
+      uncompressedSize === 0xffffffff ||
+      compressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      throw new Error("Refusing unsupported Zip64 Central Directory entry during pre-extraction validation.");
+    }
+
     totalUncompressedBytes += uncompressedSize;
     if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
       throw new Error(`Refusing zip archive exceeding uncompressed size limit (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes).`);
     }
 
     const nameStart = pos + 46;
-    const nextPos = nameStart + fileNameLen + extraLen + commentLen;
+    const extraStart = nameStart + fileNameLen;
+    const nextPos = extraStart + extraLen + commentLen;
     if (nextPos > cdOffset + cdSize) {
       throw new Error("Refusing zip Central Directory entry extending past directory bounds.");
+    }
+
+    let extraPos = extraStart;
+    while (extraPos + 4 <= extraStart + extraLen) {
+      const headerId = zipBuffer.readUInt16LE(extraPos);
+      const dataSize = zipBuffer.readUInt16LE(extraPos + 2);
+      if (headerId === 0x0001) {
+        throw new Error("Refusing unsupported Zip64 extra field during pre-extraction validation.");
+      }
+      extraPos += 4 + dataSize;
     }
 
     const entryName = zipBuffer.subarray(nameStart, nameStart + fileNameLen).toString("utf-8");
@@ -560,17 +699,21 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error(`Refusing zip archive symlink entry: ${entryName}`);
     }
 
-    if (localHeaderOffset + 30 <= cdOffset && zipBuffer.readUInt32LE(localHeaderOffset) === 0x04034b50) {
-      const lfhNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
-      if (localHeaderOffset + 30 + lfhNameLen > cdOffset) {
-        throw new Error(`Refusing truncated zip Local File Header for entry: ${entryName}`);
-      }
-      const lfhName = zipBuffer
-        .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + lfhNameLen)
-        .toString("utf-8");
-      if (lfhName !== entryName) {
-        throw new Error(`Refusing zip archive with Local File Header mismatch: '${lfhName}' vs '${entryName}'.`);
-      }
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(`Refusing zip archive with out-of-bounds Local File Header offset for entry: ${entryName}`);
+    }
+    if (zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`Refusing malformed zip Local File Header signature for entry: ${entryName}`);
+    }
+    const lfhNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+    if (localHeaderOffset + 30 + lfhNameLen > cdOffset) {
+      throw new Error(`Refusing truncated zip Local File Header for entry: ${entryName}`);
+    }
+    const lfhName = zipBuffer
+      .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + lfhNameLen)
+      .toString("utf-8");
+    if (lfhName !== entryName) {
+      throw new Error(`Refusing zip archive with Local File Header mismatch: '${lfhName}' vs '${entryName}'.`);
     }
 
     pos = nextPos;
@@ -581,6 +724,29 @@ export function validateZipEntries(zipBuffer: Buffer): void {
   }
 }
 
+export function assertDirectorySizeWithinLimit(
+  rootDir: string,
+  maxBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES
+): number {
+  let totalBytes = 0;
+  function walk(dir: string): void {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        totalBytes += lstatSync(fullPath).size;
+        if (totalBytes > maxBytes) {
+          throw new Error(`Refusing extracted archive exceeding uncompressed size limit (> ${maxBytes} bytes).`);
+        }
+      }
+    }
+  }
+  walk(rootDir);
+  return totalBytes;
+}
+
 export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
   if (/\.zip$/i.test(archivePath)) {
     validateZipEntries(readFileSync(archivePath));
@@ -589,6 +755,7 @@ export async function extractArchive(archivePath: string, destDir: string, plt: 
   try {
     await extractArchiveDirect(archivePath, stagingDir, plt);
     assertNoEscapingSymlinks(stagingDir);
+    assertDirectorySizeWithinLimit(stagingDir, MAX_ZIP_UNCOMPRESSED_BYTES);
     for (const entry of readdirSync(stagingDir)) {
       const src = join(stagingDir, entry);
       const dst = join(destDir, entry);
