@@ -60,10 +60,7 @@ import {
 } from "./tools/learning.js";
 import {
   assertChecksumDownloadPolicy,
-  assertHostCapabilityAuthorized,
-  assertSafeAudioDeviceName,
-  assertSafeSclangCode,
-  setSessionSecurityCapabilities
+  assertSafeAudioDeviceName
 } from "./utils/sclangSecurity.js";
 
 function safeAudioDeviceSchema(fieldName: string) {
@@ -95,9 +92,6 @@ const SETUP_ENGINE_SCHEMA = z.object({
   useSupernova: z.boolean().optional().default(false),
   enableLimiter: z.boolean().optional().default(true),
   limiterThreshold: z.number().finite().min(0.01).max(1.0).optional().default(0.95),
-  allowOSC: z.boolean().optional().default(false),
-  allowQuarks: z.boolean().optional().default(false),
-  allowHID: z.boolean().optional().default(false),
   releaseTag: z.string().regex(/^(?!\.{1,2}$)[A-Za-z0-9._-]+$/).optional(),
   expectedSha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   requireChecksum: z.boolean().optional().default(true)
@@ -163,7 +157,7 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 === LIFECYCLE (AUTO-START + EXPLICIT SHUTDOWN) ===
 
 - AUTO-START: You do NOT need to call setup_engine before making music — the engine automatically provisions and boots sclang + scsynth with defaults on the first music, synthesis, or introspection tool call (inspect_sc_class, create_scd_file, play_scd_file, play_code, export_scd_to_wav, etc.).
-- CUSTOMIZE: Call setup_engine only if you need non-default sampleRate, channels, audio device, Supernova, limiter settings, or security opt-ins (allowOSC/allowQuarks/allowHID).
+- CUSTOMIZE: Call setup_engine only if you need non-default sampleRate, channels, audio device, Supernova, or limiter settings.
 - SILENCE vs SHUTDOWN: Call stop_all to silence sound while keeping the engine warm; call shutdown_engine when the user wants to stop/turn off SuperCollider completely and release audio devices and memory.
 
 === DOCUMENTATION & INTROSPECTION WORKFLOW (use BEFORE writing code) ===
@@ -205,12 +199,11 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
    → list_and_configure_midi: inspect & connect MIDI ports
    → manage_extensions: install/uninstall sc3-plugins, Quarks, or add/remove workspace extension paths
 
-=== SANDBOX, SAFE ALTERNATIVES & OPT-INS ===
-- Do NOT use blocked primitives in user code: File/PathName/Archive, loadRelative/executeFile, NetAddr, Quarks/LanguageConfig, or unixCmd/Pipe.
-- Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles instead of loadRelative/executeFile.
+=== WORKSPACE HELPERS & SECURITY MODEL ===
+- Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles for clean project organization.
 - Audio samples: put files in the workspace, discover with list_audio_files, load into ~mcpBuffers[\\key] with load_audio_buffer.
 - Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark, uninstall_sc3_plugins, remove_include_path, uninstall_quark).
-- Need external OSC (NetAddr), direct Quarks code, or HID/SerialPort? Set SUPERCOLLIDER_MCP_ALLOW_OSC/QUARKS/HID=true in your MCP server env (and pass allowOSC/allowQuarks/allowHID in setup_engine), use SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS / SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS to allowlist specific symbols or NRT Score commands, or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true for unrestricted sclang.
+- Security model: sclang has no built-in language sandbox and executes with the host user's permissions by design (see SECURITY.md); file-tool paths stay scoped to the workspace and downloads verify SHA-256 checksums by default.
 
 === LEARNING SUPERCOLLIDER ===
 - Call learn_supercollider for structured lessons, synthesis/pattern recipes, runnable starter .scd snippets, and an index of official HelpSource Tutorials & Guides.
@@ -265,7 +258,7 @@ class SuperColliderMCPServer {
       tools: [
         {
           name: "setup_engine",
-          description: "Optional explicit setup: provision headless SuperCollider runtime, boot scsynth or supernova, and configure custom channels, memory, audio devices, limiter, or security opt-ins. Note: the engine auto-starts with defaults on the first music/synthesis tool call.",
+          description: "Optional explicit setup: provision headless SuperCollider runtime, boot scsynth or supernova, and configure custom channels, memory, audio devices, or limiter settings. Note: the engine auto-starts with defaults on the first music/synthesis tool call.",
           inputSchema: {
             type: "object",
             properties: {
@@ -284,9 +277,6 @@ class SuperColliderMCPServer {
               useSupernova: { type: "boolean", description: "Boot multicore Supernova instead of scsynth (enables ParGroup)", default: false },
               enableLimiter: { type: "boolean", description: "Enable multichannel lookahead limiter on output bus 0", default: true },
               limiterThreshold: { type: "number", description: "Limiter peak threshold (0.01..1.0)", default: 0.95 },
-              allowOSC: { type: "boolean", description: "Allow external OSC networking (NetAddr/sendMsg) in evaluated sclang code (note: allows sending arbitrary OSC to local scsynth)", default: false },
-              allowQuarks: { type: "boolean", description: "Allow Quarks/LanguageConfig in evaluated sclang code", default: false },
-              allowHID: { type: "boolean", description: "Allow SerialPort/HID/HIDFunc in evaluated sclang code", default: false },
               releaseTag: { type: "string", description: "Optional pinned SuperCollider release tag (e.g., Version-3.13.0)" },
               expectedSha256: { type: "string", description: "Optional expected 64-hex SHA-256 digest for downloaded runtime archive" },
               requireChecksum: { type: "boolean", description: "Fail if no SHA-256 checksum can be verified during download (defaults to true)", default: true }
@@ -826,16 +816,6 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleSetupEngine(args: z.infer<typeof SETUP_ENGINE_SCHEMA>) {
-    if (args.allowOSC) {
-      assertHostCapabilityAuthorized("osc", "setup_engine", "'allowOSC'");
-    }
-    if (args.allowQuarks) {
-      assertHostCapabilityAuthorized("quarks", "setup_engine", "'allowQuarks'");
-    }
-    if (args.allowHID) {
-      assertHostCapabilityAuthorized("hid", "setup_engine", "'allowHID'");
-    }
-
     const requireChecksum = args.requireChecksum ?? true;
     assertChecksumDownloadPolicy(
       { requireChecksum, expectedSha256: args.expectedSha256 },
@@ -861,12 +841,6 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       useSupernova: args.useSupernova,
       enableLimiter: args.enableLimiter,
       limiterThreshold: args.limiterThreshold
-    });
-
-    setSessionSecurityCapabilities({
-      allowOSC: args.allowOSC,
-      allowQuarks: args.allowQuarks,
-      allowHID: args.allowHID
     });
 
     const status = await session.getStatus();
@@ -906,7 +880,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handlePlayCode(args: z.infer<typeof PLAY_CODE_SCHEMA>) {
-    assertSafeSclangCode(args.code, "play_code");
+    // sclang evaluation is intentionally unrestricted by design (see SECURITY.md).
     const session = await ensureGlobalSession();
     const result = await session.evaluate(args.code, args.timeout);
 
@@ -970,7 +944,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
   }
 
   private async handleExportWav(args: z.infer<typeof EXPORT_WAV_SCHEMA>) {
-    assertSafeSclangCode(args.code, "export_wav", { allowScore: true });
+    // sclang evaluation is intentionally unrestricted; outputPath remains workspace-contained (see SECURITY.md).
     const session = await ensureGlobalSession();
 
     const rendered = await session.renderAudioFile({
@@ -981,9 +955,7 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       headerFormat: args.headerFormat,
       sampleFormat: args.bitDepth,
       channels: args.channels,
-      renderMode: args.renderMode,
-      securityContext: "export_wav",
-      securityOverrides: { allowScore: true }
+      renderMode: args.renderMode
     });
 
     return this.jsonResponse({

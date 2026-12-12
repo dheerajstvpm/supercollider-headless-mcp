@@ -129,7 +129,7 @@ await mcp.callTool("export_scd_to_wav", {
 
 | Tool | Purpose |
 |------|---------|
-| `setup_engine` | Optional explicit setup: provision runtime, boot scsynth/supernova, configure channels/memory/devices/limiter & capabilities (engine auto-starts with defaults on first music tool call) |
+| `setup_engine` | Optional explicit setup: provision runtime, boot scsynth/supernova, configure channels/memory/devices/limiter (engine auto-starts with defaults on first music tool call) |
 | `shutdown_engine` | Shut down SuperCollider engine (`sclang` & `scsynth`/`supernova`) completely and release audio devices/memory |
 | `inspect_sc_class` | **Reflection**: exact class hierarchy, method signatures, arg names, defaults |
 | `lookup_sc_docs` | **Documentation**: official `.schelp` → clean Markdown with examples |
@@ -207,15 +207,13 @@ my-song/
 - Master lookahead limiter (`\mcpLimiter`) is active on output bus 0 by default (toggle via `setup_engine` or `set_control`)
 - **VERIFY ALL UGEN ARGS WITH `inspect_sc_class` BEFORE WRITING CODE**
 
-### Sandbox Rules & Safe Alternatives (Important)
+### Recommended MCP Helpers & Security Note
 
-By default, `sclang` static security blocks `File`, `PathName`, `Archive`, `loadRelative`, `executeFile`, `NetAddr`, `Quarks`, `LanguageConfig`, `HID`, `SerialPort`, `perform`, and `unixCmd`/`Pipe`. Always use the safe MCP equivalents instead:
-
-- **Multi-file `.scd` projects**: Use `// @include "01_synths.scd"` or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` instead of `loadRelative` / `executeFile`.
-- **Sample loading**: Place audio files in the workspace, discover them with `list_audio_files`, and load them via `load_audio_buffer` into `~mcpBuffers[\key]` instead of `PathName` / `File`.
-- **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) instead of `Quarks.install` or `LanguageConfig`.
-- **Opt-in capabilities**: If the user explicitly needs `NetAddr` (OSC), direct `Quarks`/`LanguageConfig`, or `HID`/`SerialPort`, enable `allowOSC: true`, `allowQuarks: true`, or `allowHID: true` in `setup_engine` (or tell them to set `SUPERCOLLIDER_MCP_ALLOW_OSC=true` / `QUARKS=true` / `HID=true` in their MCP config). Only recommend `SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true` if they need arbitrary `File`/`PathName`/`executeFile`.
+- **Multi-file `.scd` projects**: Use `// @include "01_synths.scd"` or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` for clean workspace-relative composition.
+- **Sample loading**: Place audio files in the workspace, discover them with `list_audio_files`, and load them via `load_audio_buffer` into `~mcpBuffers[\key]`.
+- **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`).
 - **Teaching users**: Use `learn_supercollider` (and `lookup_sc_docs` on `Guides/` or `Tutorials/`) to give hands-on, audible lessons and runnable recipes.
+- **Security model**: SuperCollider (`sclang`) has no built-in language sandbox and runs with the host user's permissions. Only evaluate `.scd` files from trusted sources and keep MCP client tool-approval enabled when working with untrusted content.
 
 ---
 

@@ -9,46 +9,12 @@ import {
   listWorkspaceFiles,
   resolveSafeWorkspacePath
 } from "../dist/utils/pathSecurity.js";
-import {
-  assertSafeSclangCode,
-  setSessionSecurityCapabilities
-} from "../dist/utils/sclangSecurity.js";
 import { validateGitHubAssetUrl } from "../dist/runtime/provisioner.js";
 import { SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
 import { playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
 import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
-
-describe("scoped security capabilities", () => {
-  afterEach(() => {
-    setSessionSecurityCapabilities({});
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_OSC"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_HID"];
-  });
-
-  it("allows NetAddr only when allowOSC is enabled while keeping File/unixCmd blocked", () => {
-    assert.throws(() => assertSafeSclangCode(`NetAddr("127.0.0.1", 57120);`), /Security policy blocked/);
-
-    setSessionSecurityCapabilities({ allowOSC: true });
-    assert.doesNotThrow(() => assertSafeSclangCode(`NetAddr("127.0.0.1", 57120).sendMsg("/ping");`));
-    assert.throws(() => assertSafeSclangCode(`"whoami".unixCmd;`), /Security policy blocked/);
-    assert.throws(() => assertSafeSclangCode(`File("/etc/passwd", "r");`), /Security policy blocked/);
-  });
-
-  it("supports env-var capability toggles for quarks and hid", () => {
-    assert.throws(() => assertSafeSclangCode(`Quarks.install("Vowel");`), /Security policy blocked/);
-    assert.throws(() => assertSafeSclangCode(`HID.findAvailable;`), /Security policy blocked/);
-
-    process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"] = "true";
-    process.env["SUPERCOLLIDER_MCP_ALLOW_HID"] = "true";
-
-    assert.doesNotThrow(() => assertSafeSclangCode(`Quarks.install("Vowel");`));
-    assert.doesNotThrow(() => assertSafeSclangCode(`HID.findAvailable;`));
-    assert.throws(() => assertSafeSclangCode(`Pipe("ls", "r");`), /Security policy blocked/);
-  });
-});
 
 describe("workspace sample discovery & multi-format paths", () => {
   let tempRoot: string;
@@ -105,7 +71,7 @@ describe("workspace sample discovery & multi-format paths", () => {
     );
   });
 
-  it("blocks @include directives that escape workspace or inject unsafe sclang", async () => {
+  it("blocks @include directives that escape the workspace", async () => {
     writeFileSync(
       join(workspace, "escape.scd"),
       `// @include "../../outside.scd"\nSinOsc.ar(440);`
@@ -113,16 +79,6 @@ describe("workspace sample discovery & multi-format paths", () => {
     await assert.rejects(
       () => playScdFile({ filePath: "escape.scd", stopPrevious: false }),
       /Access denied/
-    );
-
-    writeFileSync(join(workspace, "unsafe_inc.scd"), `"whoami".unixCmd;`);
-    writeFileSync(
-      join(workspace, "main.scd"),
-      `// @include "unsafe_inc.scd"\nSinOsc.ar(440);`
-    );
-    await assert.rejects(
-      () => playScdFile({ filePath: "main.scd", stopPrevious: false }),
-      /Security policy blocked/
     );
   });
 });
@@ -193,14 +149,14 @@ describe("learn_supercollider curriculum & recipes", () => {
       const res = await learnSuperCollider({ topic });
       assert.equal(res.mode, "lesson");
       assert.ok(res.lesson);
-      assert.doesNotThrow(() => assertSafeSclangCode(res.lesson!.runnableExample.code, `lesson ${topic}`));
+      assert.ok(res.lesson!.runnableExample.code.length > 0);
     }
 
     const recipesRes = await learnSuperCollider({ topic: "sound_recipes" });
     assert.equal(recipesRes.mode, "sound_recipes");
     assert.ok(recipesRes.recipes && recipesRes.recipes.length >= 4);
     for (const recipe of recipesRes.recipes!) {
-      assert.doesNotThrow(() => assertSafeSclangCode(recipe.code, `recipe ${recipe.name}`));
+      assert.ok(recipe.code.length > 0);
     }
   });
 
@@ -275,6 +231,7 @@ describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
       });
       assert.match(init.instructions, /AUTO-START/i);
       assert.match(init.instructions, /shutdown_engine/);
+      assert.match(init.instructions, /SECURITY\.md/);
 
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
@@ -305,10 +262,6 @@ describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
       assert.equal(shutdownPayload.success, true);
       assert.equal(shutdownPayload.stopped, false);
       assert.equal(shutdownPayload.running, false);
-
-      const unsafeRes = await rpc("tools/call", { name: "play_code", arguments: { code: `"whoami".unixCmd;` } });
-      assert.equal(unsafeRes.isError, true);
-      assert.match(unsafeRes.content[0].text, /Security policy blocked/);
 
       const promptsList = await rpc("prompts/list");
       const promptNames = (promptsList.prompts as Array<{ name: string }>).map(p => p.name);

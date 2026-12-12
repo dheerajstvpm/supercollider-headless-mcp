@@ -9,7 +9,6 @@ import {
   RenderMode
 } from "../engine/scSession.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertSafeSclangCode } from "../utils/sclangSecurity.js";
 
 const MAX_SCD_CODE_CHARS = 512 * 1024;
 
@@ -99,7 +98,6 @@ function resolveScdWithIncludes(
     assertNotSymlink(safe.fullPath);
     visited.add(safe.fullPath);
     const incCode = readFileSync(safe.fullPath, "utf-8");
-    assertSafeSclangCode(incCode, `${contextLabel} include (${safe.relativePath})`);
     chunks.push(resolveScdWithIncludes(safe.fullPath, incCode, [], contextLabel, visited));
   };
 
@@ -183,7 +181,6 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   }
 
   const formattedCode = formatScdCode(args.code);
-  assertSafeSclangCode(formattedCode, "create_scd_file", { allowScore: !args.autoPlay });
 
   assertNotSymlink(filePath);
   writeFileSync(filePath, formattedCode, "utf-8");
@@ -231,8 +228,6 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
   }
 
-  assertSafeSclangCode(newCode, "update_scd_file", { allowScore: !args.autoPlay });
-
   assertNotSymlink(filePath);
   writeFileSync(filePath, newCode, "utf-8");
 
@@ -268,7 +263,6 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
 
   assertNotSymlink(filePath);
   const rawCode = readFileSync(filePath, "utf-8");
-  assertSafeSclangCode(rawCode, `play_scd_file (${relPath})`);
   const resolvedCode = resolveScdWithIncludes(
     filePath,
     rawCode,
@@ -328,7 +322,6 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
 
   assertNotSymlink(filePath);
   let scdCode = readFileSync(filePath, "utf-8");
-  assertSafeSclangCode(scdCode, `export_scd_to_wav (${relPath})`, { allowScore: true });
   scdCode = resolveScdWithIncludes(
     filePath,
     scdCode,
@@ -349,9 +342,7 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     headerFormat,
     sampleFormat: sampleFormatToSc(args.bitDepth || "int24"),
     channels: args.channels,
-    renderMode: (args.renderMode ?? "auto") as RenderMode,
-    securityContext: `export_scd_to_wav (${relPath})`,
-    securityOverrides: { allowScore: true }
+    renderMode: (args.renderMode ?? "auto") as RenderMode
   });
 
   const relOutputPath = relative(workspaceRoot, rendered.outputPath);

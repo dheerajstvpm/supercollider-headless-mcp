@@ -19,12 +19,8 @@ import {
   assertNotSymlink
 } from "../dist/utils/pathSecurity.js";
 import {
-  assertSafeAudioDeviceName,
-  assertSafeSclangCode,
-  getAllowedScoreCommands,
-  getAllowedSclangSymbols,
-  stripSclangComments,
-  setSessionSecurityCapabilities
+  assertChecksumDownloadPolicy,
+  assertSafeAudioDeviceName
 } from "../dist/utils/sclangSecurity.js";
 import {
   validateGitHubAssetUrl,
@@ -137,323 +133,59 @@ describe("pathSecurity", () => {
   });
 });
 
-describe("sclangSecurity", () => {
-  let prevAllowUnsafe: string | undefined;
-
-  beforeEach(() => {
-    prevAllowUnsafe = process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
-  });
-
-  afterEach(() => {
-    if (prevAllowUnsafe === undefined) {
-      delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
-    } else {
-      process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"] = prevAllowUnsafe;
-    }
-  });
-
-  it("allows normal SynthDef, Pdef, and comment text", () => {
-    const safeCode = `
-      // File comment: perform smooth filter sweep without compile issues
-      /* Nested /* NetAddr File unixCmd */ comment */
-      s.sync;
-      SynthDef(\\warmPad, { |out=0, freq=220, amp=0.2, gate=1, file=0|
-        var sig = Saw.ar(freq) * amp;
-        var env = EnvGen.kr(Env.adsr(0.1, 0.2, 0.7, 0.5), gate, doneAction: 2);
-        Out.ar(out, Pan2.ar(RLPF.ar(sig, 1200, 0.4), 0, env));
-      }).add;
-      Pdef(\\pad, Pbind(\\instrument, \\warmPad, \\degree, Pseq([0, 2, 4], inf))).play;
-    `;
-    assert.doesNotThrow(() => assertSafeSclangCode(safeCode));
-  });
-
-  it("strips nested sclang comments while preserving strings", () => {
-    const stripped = stripSclangComments(`"http://example.com" // comment\n/* a /* b */ c */ x`);
-    assert.ok(stripped.includes(`"http://example.com"`));
-    assert.ok(!stripped.includes("comment"));
-    assert.ok(!stripped.includes("b"));
-    assert.ok(stripped.includes("x"));
-  });
-
-  it("blocks OS execution, file I/O, network, and dynamic eval/reflection", () => {
-    const dangerousSnippets = [
-      `"whoami".unixCmd;`,
-      `systemCmd("id");`,
-      `Pipe("ls", "r");`,
-      `File("/etc/passwd", "r").readAllString;`,
-      `NetAddr("127.0.0.1", 57120).sendMsg("/test");`,
-      `"1 + 1".interpret;`,
-      `"1 + 1".compile.value;`,
-      `"whoami".perform(\\unixCmd);`,
-      `perform("whoami", \\unixCmd);`,
-      `thisProcess.interpreter.interpret("1");`,
-      `Score.recordNRT([], "/tmp/a.osc", "/tmp/a.wav");`,
-      `SynthDef(\\x, { Out.ar(0, SinOsc.ar) }).writeDefFile("/tmp");`,
-      `LanguageConfig.addIncludePath("/tmp");`
-    ];
-
-    for (const snippet of dangerousSnippets) {
-      assert.throws(() => assertSafeSclangCode(snippet), /Security policy blocked/);
-    }
-  });
-
-  it("permits unsafe code only when SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true", () => {
-    process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"] = "true";
-    assert.doesNotThrow(() => assertSafeSclangCode(`"echo ok".unixCmd;`));
-  });
-
-  it("blocks createScdFile and updateScdFile even with autoPlay=false when code is unsafe", async () => {
+describe("unrestricted sclang idioms (Option A)", () => {
+  it("allows standard SuperCollider idioms like File, Buffer.read, NetAddr, and Score in createScdFile/updateScdFile", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-scd-"));
     const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
     process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempRoot;
     try {
-      await assert.rejects(
-        () =>
-          createScdFile({
-            filePath: "bad.scd",
-            code: `"whoami".unixCmd;`,
-            autoPlay: true,
-            overwrite: false
-          }),
-        /Security policy blocked/
-      );
-      assert.equal(existsSync(join(tempRoot, "bad.scd")), false);
-
-      await assert.rejects(
-        () =>
-          createScdFile({
-            filePath: "bad_noplay.scd",
-            code: `"whoami".unixCmd;`,
-            autoPlay: false,
-            overwrite: false
-          }),
-        /Security policy blocked/
-      );
-      assert.equal(existsSync(join(tempRoot, "bad_noplay.scd")), false);
-
-      await createScdFile({
-        filePath: "good.scd",
-        code: "SinOsc.ar(440);",
+      const created = await createScdFile({
+        filePath: "idioms.scd",
+        code: `Buffer.read(s, "kick.wav"); NetAddr("127.0.0.1", 57120).sendMsg("/ping"); Score([]);`,
         autoPlay: false,
         overwrite: false
       });
-      await assert.rejects(
-        () =>
-          updateScdFile({
-            filePath: "good.scd",
-            updatedCode: `("Pi" ++ "pe").asSymbol.asClass.new("id", "r");`,
-            autoPlay: false
-          }),
-        /Security policy blocked/
-      );
+      assert.equal(created.success, true);
+      assert.equal(existsSync(join(tempRoot, "idioms.scd")), true);
+
+      const updated = await updateScdFile({
+        filePath: "idioms.scd",
+        updatedCode: `File.exists("kick.wav"); loadRelative("helper.scd");`,
+        autoPlay: false
+      });
+      assert.equal(updated.success, true);
     } finally {
       if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
       else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
-
-  it("blocks lexical desync via $ char literals, unterminated literals, dynamic class lookup, aliasing, and unblocked primitives", () => {
-    const bypassSnippets = [
-      `$"; " /* "; "whoami".unixCmd; " */ "; $";`,
-      `$"; " // "; "whoami".unixCmd;`,
-      `$'; ' /* '; "whoami".unixCmd; ' */ '; $';`,
-      `var s = "unterminated;`,
-      `var s = 'unterminated;`,
-      `/* unterminated comment`,
-      `("Pi" ++ "pe").asSymbol.asClass.new("whoami", "r");`,
-      `("Fi" ++ "le").asSymbol.asClass.new("/etc/passwd", "r");`,
-      `Class.allClasses;`,
-      `Server.program = "/bin/sh";`,
-      `var srv = Server; srv.program = "/bin/sh";`,
-      `SoundFile.openRead("/etc/passwd");`,
-      `Buffer.read(s, "/etc/passwd");`,
-      `b.write("/tmp/out.wav");`,
-      `"SECRET".getenv;`,
-      `var m = Main; m.open("/etc/passwd");`,
-      `var p = Platform; p.killAll;`,
-      `"/tmp/evil.scd".load;`,
-      `obj.writeArchive("/tmp/a");`,
-      `~mcpEval.value("(\"id\"." ++ "unix" ++ "Cmd)", "1");`,
-      `~mcpToJson = { "pwn" };`,
-      `~mcpSetLimiter.value(false, 1.0);`,
-      `topEnvironment[\\mcpEval].value("1");`,
-      `program_(Server, "/bin/sh");`,
-      `load("/tmp/evil.scd");`,
-      `read(Buffer, s, "/etc/passwd");`,
-      `allocRead(Buffer, s, "/etc/passwd");`,
-      `write(buf, "/tmp/out.wav");`,
-      `open(Main, "/etc/passwd");`,
-      `"calc.exe".openOS;`,
-      `openOS("calc.exe");`,
-      `s.sendMsg(\\b_write, 0, "/tmp/pwn.wav", "wav", "int16", -1, 0, 0);`,
-      `s.sendMsg(\\b_allocRead, 0, "/etc/passwd");`,
-      `s.sendMsg(\\d_load, "/tmp/evil.scsyndef");`,
-      `s.addr.sendMsg("/test");`,
-      `sendMsg(s, "/test");`,
-      `s.record("/tmp/outside.wav", duration: 0.1);`,
-      `Recorder(s).record("/tmp/outside.wav");`,
-      `record(s, "/tmp/outside.wav");`,
-      `SynthDef(\\evil, { Out.ar(0, SinOsc.ar) }).store(\\global, "/tmp/outside");`,
-      `History.saveCS("/tmp/evil.scd");`,
-      `History.loadCS("/etc/passwd");`,
-      `"/etc/passwd".parseYAMLFile;`,
-      `"/tmp/secrets.json".parseJSONFile;`,
-      `SCDoc.parseFileFull("/etc/passwd");`,
-      `"whoami".runInTerminal;`,
-      `"whoami".superPerform(\\unixCmd);`,
-      `"whoami".superPerformList(\\unixCmd, []);`,
-      `currentEnvironment[\\mcpSetLimiter].value(false, 1.0);`,
-      `Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`,
-      `Message("whoami", ("unix" ++ "Cmd").asSymbol).value;`,
-      `MethodQuote(("unix" ++ "Cmd").asSymbol).value("whoami");`,
-      `("unix" ++ "Cmd").asSymbol.applyTo("whoami");`,
-      `"whoami".performArgs(("unix" ++ "Cmd").asSymbol);`,
-      `"whoami".superPerformArgs(("unix" ++ "Cmd").asSymbol);`,
-      `multiChannelPerform("whoami", ("unix" ++ "Cmd").asSymbol);`,
-      `{}.functionPerformList(\\value, []);`,
-      `"whoami".prUnixCmd;`,
-      `Platform.clearMetadata("foo");`,
-      `Platform.killProcessByID(1234);`,
-      `"/tmp/evil".mkdir;`,
-      `"/*".pathMatch;`,
-      `"~/.ssh".realPath;`,
-      `"foo".absolutePath;`,
-      `obj.writeTextArchive("/tmp/a");`,
-      `Object.readTextArchive("/tmp/evil.scd");`,
-      `obj.writeBinaryArchive("/tmp/a");`,
-      `Object.readBinaryArchive("/tmp/a");`,
-      `"Vowel".include;`,
-      `"Vowel".exclude;`,
-      `1.class.nextclass;`,
-      `thisMethod.ownerClass;`,
-      `"a".class.methods;`,
-      `1.instVarAt(0);`,
-      `1.slotPut(0, 0);`,
-      `1.getBackTrace;`,
-      `("mcp" ++ "Limiter").asSymbol.envirGet;`,
-      `("mcp" ++ "Ready").asSymbol.envirPut(false);`,
-      `1.prHalt;`,
-      `1.crash;`,
-      `0.exit;`,
-      `exit(0);`,
-      `s.quit;`,
-      `quit(s);`,
-      `s.loadDirectory("/tmp/evil");`,
-      `Buffer.alloc(s, 1024, 1).path_("/etc/passwd");`,
-      `b.path = "/etc/passwd";`,
-      `path_(b, "/etc/passwd");`,
-      `s.cachedBuffersDo({ |b| b });`,
-      `Score([[0.0, [\\s_new, \\kick, 1000]]]).saveToFile("/tmp/evil.txt");`,
-      `Score([[0.0, [\\s_new, \\kick, 1000]]]).writeOSCFile("/tmp/evil.osc");`,
-      `Score.writeFromFile("/etc/passwd", "/tmp/evil.osc");`,
-      `Score.recordNRTThen([], "/tmp/a.osc", "/tmp/a.wav");`,
-      `ObjectTable.put(1, "whoami"); ObjectTable.objPerform(1, ("unix" ++ "Cmd").asSymbol);`,
-      `["whoami"].performInPlace(("unix" ++ "Cmd").asSymbol, 0, 0, []);`,
-      `Git(".").git(["&& whoami"]);`,
-      `"calc.exe".openDocument;`,
-      `"https://example.com".openHTMLFile;`,
-      `SCDocHTMLRenderer.renderToFile("/tmp/evil.html", nil, nil);`,
-      `Library.write;`,
-      `Library.read;`,
-      `s.options.bindAddress = "127.0.0.1; id";`,
-      `s.options.ugenPluginsPath = "/tmp/evil";`,
-      `s.options.restrictedPath = "/tmp/evil";`,
-      `s.options.device = "\"; id; #";`,
-      `s.reboot;`,
-      `s.boot;`,
-      `Server.new(\\evil);`,
-      `Server(\\evil);`,
-      `(type: \\allocWrite, path: "/tmp/pwn.wav", numFrames: 1024, numChannels: 1).play;`,
-      `(type: \\allocRead, path: "/etc/passwd").play;`,
-      `(type: \\setProperties, receiver: Server, args: [\\program], program: "/bin/sh").play;`,
-      `(type: \\cue, path: "/etc/passwd").play;`,
-      `(type: \\load, filename: "/etc/passwd").play;`,
-      `(type: \\read, filename: "/etc/passwd").play;`,
-      `Pbind(\\type, \\cue, \\path, "/etc/passwd").play;`,
-      `(type: \\midi, midiout: "whoami", midiEventFunctions: IdentityDictionary.new).play;`,
-      `Main.openUDPPort(57120);`
-    ];
-
-    for (const snippet of bypassSnippets) {
-      assert.throws(() => assertSafeSclangCode(snippet), /Security policy blocked/, `Expected block for: ${snippet}`);
-    }
-
-    assert.doesNotThrow(
-      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]);`, "export_wav", { allowScore: true })
-    );
-    assert.throws(
-      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).play;`, "export_wav", { allowScore: true }),
-      /Security policy blocked/
-    );
-    assert.throws(
-      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).saveToFile("/tmp/pwn.txt");`, "export_wav", { allowScore: true }),
-      /Security policy blocked/
-    );
-    assert.throws(
-      () => assertSafeSclangCode(`Score([[0.0, [\\s_new, \\kick, 1000]]]).writeOSCFile("/tmp/pwn.osc");`, "export_wav", { allowScore: true }),
-      /Security policy blocked/
-    );
-    assert.throws(
-      () => assertSafeSclangCode(`Score.writeFromFile("/etc/passwd", "/tmp/pwn.osc");`, "export_wav", { allowScore: true }),
-      /Security policy blocked/
-    );
-
-    assert.throws(
-      () => assertSafeSclangCode(`s.sendMsg(\\b_write, 0, "/tmp/pwn.wav");`, "test", { allowOSC: true }),
-      /Security policy blocked/
-    );
-    assert.throws(
-      () => assertSafeSclangCode(`s.sendMsg(\\d_load, "/tmp/evil.scsyndef");`, "test", { allowOSC: true }),
-      /Security policy blocked/
-    );
-
-    const safeSnippets = [
-      `var c = $"; var q = $'; var b = $\\"; SinOsc.ar(440);`,
-      `SynthDef(\\midiLead, { |out=0, freq=440, program=0, open=0, load=0, record=0, store=0, include=0, mkdir=0, methods=0, exit=0, quit=0, path=0, boot=0, device=0, protocol=0, read=0, write=0| Out.ar(out, SinOsc.ar(freq)); }).add;`,
-      `if (buf.path == "kick.wav") { buf.bufnum };`,
-      `s.waitForBoot({ s.sync; Server.default.sampleRate; });`,
-      `~waveBuf = Buffer.alloc(s, 1024, 1); ~waveBuf.sine1([1, 0.5], true, true, true);`,
-      `PlayBuf.ar(2, ~mcpBuffers[\\kick], 1.0, doneAction: 2);`,
-      `~mcpMidiOut[\\default].noteOn(0, 60, 100);`
-    ];
-
-    for (const snippet of safeSnippets) {
-      assert.doesNotThrow(() => assertSafeSclangCode(snippet), `Expected allow for: ${snippet}`);
-    }
-  });
 });
 
-describe("capability escalation and env isolation", () => {
+describe("download policy, device CLI validation, and env isolation", () => {
   afterEach(() => {
-    setSessionSecurityCapabilities({});
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_OSC"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_HID"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+    delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
   });
 
-  it("blocks manage_extensions Quarks/LanguageConfig actions unless quarks capability is authorized", async () => {
-    await assert.rejects(
-      () => manageExtensions({ action: "add_include_path", path: ".", requireChecksum: false, force: false, recompile: false }),
-      /Security policy blocked/
+  it("enforces checksum policy on setup_engine and manage_extensions(install_sc3_plugins)", async () => {
+    assert.throws(
+      () => assertChecksumDownloadPolicy({ requireChecksum: false }, "setup_engine"),
+      /Security policy blocked setup_engine/
     );
+
     await assert.rejects(
-      () => manageExtensions({ action: "install_quark", quarkName: "Vowel", requireChecksum: false, force: false, recompile: false }),
-      /Security policy blocked/
-    );
-    await assert.rejects(
-      () => manageExtensions({ action: "install_sc3_plugins", requireChecksum: true, force: false, recompile: false }),
-      /Security policy blocked/
-    );
-    await assert.rejects(
-      () => manageExtensions({ action: "uninstall_sc3_plugins", requireChecksum: true, force: false, recompile: false }),
-      /Security policy blocked/
+      () =>
+        manageExtensions({
+          action: "install_sc3_plugins",
+          requireChecksum: false,
+          force: false,
+          recompile: false
+        }),
+      /requireChecksum: false.*SUPERCOLLIDER_REQUIRE_CHECKSUM=false/
     );
   });
 
-  it("blocks setup_engine tool-level capability escalation when host env flags are unset", async () => {
+  it("enforces checksum policy and audio device CLI validation over MCP RPC", async () => {
     const child = spawn(process.execPath, ["dist/index.js"], {
       stdio: ["pipe", "pipe", "pipe"]
     });
@@ -500,12 +232,6 @@ describe("capability escalation and env isolation", () => {
         clientInfo: { name: "sec-test", version: "1.0.0" }
       });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-
-      for (const flag of ["allowOSC", "allowQuarks", "allowHID"]) {
-        const res = await rpc("tools/call", { name: "setup_engine", arguments: { [flag]: true } });
-        assert.equal(res.isError, true);
-        assert.match(res.content[0].text, /Security policy blocked setup_engine/);
-      }
 
       const unverifiedRes = await rpc("tools/call", {
         name: "setup_engine",
@@ -843,7 +569,7 @@ describe("SCSession evaluation isolation & buffer cap", () => {
     }
   });
 
-  it("enforces NRT Score OSC command allowlist and fails closed on auto mode", () => {
+  it("supports unrestricted NRT Score and cached buffers in buildRenderScript", () => {
     const script = buildRenderScript({
       sclangOutPath: "/tmp/out.wav",
       sclangOscPath: "/tmp/nrt.osc",
@@ -855,92 +581,13 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       renderMode: "auto",
       escapedCode: "Score([[0.0, [\\\\s_new, \\\\kick, 1000]]]);",
       memSize: 65536,
-      numWireBufs: 512,
-      enforceSafeScore: true
+      numWireBufs: 512
     });
 
-    assert.ok(script.includes("var enforceSafeScore = true;"));
-    assert.ok(script.includes("validateScoreMsgs.value(userResult.score);"));
-    assert.ok(script.includes("validateScoreMsgs.value(patScore.score);"));
-    assert.ok(script.includes("validateScoreMsg.value(arg, depth + 1);"));
-    assert.ok(script.includes("arg.isKindOf(RawArray)"));
-    assert.ok(script.includes("msg[1].isKindOf(Int8Array).not"));
-    assert.ok(script.includes("SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"));
-    assert.ok(script.includes("~mcpAuthorizedBufferPaths[buf.bufnum] == buf.path"));
-    assert.ok(script.includes('errMsg.contains("Security policy blocked")'));
-    assert.ok(!script.includes("allowedScoreCmds = IdentitySet[\n  \\b_write"));
-
-    const extendedScript = buildRenderScript({
-      sclangOutPath: "/tmp/out.wav",
-      sclangOscPath: "/tmp/nrt.osc",
-      sampleRate: 48000,
-      headerFormat: "wav",
-      sampleFormat: "int24",
-      channels: 2,
-      duration: 5,
-      renderMode: "auto",
-      escapedCode: "Score([]);",
-      memSize: 65536,
-      numWireBufs: 512,
-      enforceSafeScore: true,
-      extraAllowedScoreCmds: ["/b_read", "d_load"]
-    });
-    assert.ok(extendedScript.includes("\\b_read, \\d_load"));
-  });
-
-  it("supports scoped host allowlists and clear opt-in guidance for sclang symbols and Score commands", async () => {
-    const prevSymbols = process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"];
-    const prevScoreCmds = process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"];
-    const prevQuarks = process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
-    const prevReqChecksum = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
-
-    try {
-      assert.throws(
-        () => assertSafeSclangCode(`myObj.read("x");`),
-        /SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS/
-      );
-      assert.throws(
-        () => assertSafeSclangCode(`Quarks.install("Vowel");`),
-        /SUPERCOLLIDER_MCP_ALLOW_QUARKS=true.*allowQuarks: true/
-      );
-
-      process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = "read";
-      assert.deepEqual([...getAllowedSclangSymbols()], ["read"]);
-      assert.doesNotThrow(() => assertSafeSclangCode(`myObj.read("x");`));
-      assert.throws(() => assertSafeSclangCode(`myObj.write("x");`), /Security policy blocked/);
-      assert.throws(() => assertSafeSclangCode(`"id".unixCmd;`), /Security policy blocked/);
-
-      process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = "bad;token";
-      assert.throws(() => getAllowedSclangSymbols(), /Invalid symbol/);
-
-      process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = "/b_read, d_load";
-      assert.deepEqual(getAllowedScoreCommands(), ["b_read", "d_load"]);
-
-      process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = "bad cmd!";
-      assert.throws(() => getAllowedScoreCommands(), /Invalid OSC command/);
-
-      process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"] = "true";
-      delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
-      await assert.rejects(
-        () =>
-          manageExtensions({
-            action: "install_sc3_plugins",
-            requireChecksum: false,
-            force: false,
-            recompile: false
-          }),
-        /requireChecksum: false.*SUPERCOLLIDER_REQUIRE_CHECKSUM=false/
-      );
-    } finally {
-      if (prevSymbols === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"];
-      else process.env["SUPERCOLLIDER_MCP_ALLOW_SCLANG_SYMBOLS"] = prevSymbols;
-      if (prevScoreCmds === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"];
-      else process.env["SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS"] = prevScoreCmds;
-      if (prevQuarks === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"];
-      else process.env["SUPERCOLLIDER_MCP_ALLOW_QUARKS"] = prevQuarks;
-      if (prevReqChecksum === undefined) delete process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"];
-      else process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"] = prevReqChecksum;
-    }
+    assert.ok(script.includes("Score.recordNRT("));
+    assert.ok(script.includes("if (buf.path.notNil)"));
+    assert.ok(!script.includes("validateScoreMsgs"));
+    assert.ok(!script.includes("~mcpAuthorizedBufferPaths"));
   });
 
   it("uses an unpredictable private temporary directory when home config path is unwritable", () => {
@@ -1019,59 +666,51 @@ describe("SCSession evaluation isolation & buffer cap", () => {
     }
   });
 
-  it("hardens Event.default eventTypes on startup and caps realtime render duration", async () => {
-    const prevUnsafe = process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
-    delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
+  it("leaves Event.default eventTypes intact on startup and caps realtime render duration", async () => {
+    const startup = buildStartupCode({
+      sclangPath: "sclang",
+      scsynthPath: "scsynth",
+      scDir: "/tmp/sc"
+    });
+    assert.ok(!startup.includes("Event.removeEventType(k)"));
+    assert.ok(!startup.includes("~mcpAuthorizedBufferPaths"));
+
+    const script = buildRenderScript({
+      sclangOutPath: "/tmp/out.wav",
+      sclangOscPath: "/tmp/nrt.osc",
+      sampleRate: 48000,
+      headerFormat: "wav",
+      sampleFormat: "int24",
+      channels: 2,
+      duration: 600,
+      renderMode: "auto",
+      escapedCode: "SinOsc.ar(440);",
+      memSize: 65536,
+      numWireBufs: 512
+    });
+    assert.ok(script.includes(`if (dur > ${MAX_REALTIME_RENDER_SECONDS})`));
+
+    const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-rtcap-"));
     try {
-      const startup = buildStartupCode({
-        sclangPath: "sclang",
-        scsynthPath: "scsynth",
-        scDir: "/tmp/sc"
+      const session = new SCSession({
+        sclangPath: process.execPath,
+        scsynthPath: process.execPath,
+        scDir: tempDir,
+        version: "test",
+        isManaged: false
       });
-      assert.ok(startup.includes("Event.removeEventType(k)"));
-      assert.ok(startup.includes("midiout.isKindOf(MIDIOut).not"));
-
-      const script = buildRenderScript({
-        sclangOutPath: "/tmp/out.wav",
-        sclangOscPath: "/tmp/nrt.osc",
-        sampleRate: 48000,
-        headerFormat: "wav",
-        sampleFormat: "int24",
-        channels: 2,
-        duration: 600,
-        renderMode: "auto",
-        escapedCode: "SinOsc.ar(440);",
-        memSize: 65536,
-        numWireBufs: 512,
-        enforceSafeScore: true
-      });
-      assert.ok(script.includes(`if (dur > ${MAX_REALTIME_RENDER_SECONDS})`));
-
-      const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-rtcap-"));
-      try {
-        const session = new SCSession({
-          sclangPath: process.execPath,
-          scsynthPath: process.execPath,
-          scDir: tempDir,
-          version: "test",
-          isManaged: false
-        });
-        await assert.rejects(
-          () =>
-            session.renderAudioFile({
-              code: "SinOsc.ar(440);",
-              outputPath: "out.wav",
-              duration: MAX_REALTIME_RENDER_SECONDS + 1,
-              renderMode: "realtime"
-            }),
-          /realtime recording is capped/
-        );
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
+      await assert.rejects(
+        () =>
+          session.renderAudioFile({
+            code: "SinOsc.ar(440);",
+            outputPath: "out.wav",
+            duration: MAX_REALTIME_RENDER_SECONDS + 1,
+            renderMode: "realtime"
+          }),
+        /realtime recording is capped/
+      );
     } finally {
-      if (prevUnsafe === undefined) delete process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"];
-      else process.env["SUPERCOLLIDER_MCP_ALLOW_UNSAFE"] = prevUnsafe;
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

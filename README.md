@@ -104,9 +104,9 @@ await mcp.callTool("setup_engine", {
   numOutputBusChannels: 2,  // 2 for stereo, 4/8/16+ for spatial/Ambisonics
   numInputBusChannels: 2,   // 0 to disable input
   memSize: 65536,           // Real-time memory in KB (64 MB default)
+  numWireBufs: 512,
   useSupernova: false,      // Boot multicore supernova instead of scsynth
   enableLimiter: true,      // Lookahead multichannel limiter on bus 0
-  allowOSC: false,          // Opt-in external NetAddr OSC
   device: "default"         // Or use outDevice / inDevice separately
 });
 ```
@@ -587,36 +587,38 @@ LLM: → export_scd_to_wav("song/03_arrangement.scd", durationSeconds: 120)
 
 ---
 
-## 🔒 Sandbox, Safe Alternatives & Opt-In Capabilities
+## 🔒 Security Model & Workspace Helpers
 
-For safety when an LLM runs `sclang`, the server runs a static security guard (`sclangSecurity.ts`) and workspace path guard (`pathSecurity.ts`) by default. You can still build full tracks, sample libraries, multi-file projects, and extensions without disabling the sandbox:
+`supercollider-headless-mcp` gives your LLM **unrestricted SuperCollider access** — just like running the SuperCollider IDE locally. SuperCollider (`sclang` / `scsynth`) has no built-in language sandbox, so any evaluated code runs with your OS user privileges. See [SECURITY.md](SECURITY.md) for the full threat model.
 
-### 1. Out-of-the-Box Safe Workflows (No Flags Needed)
-| What you want to do | Blocked primitive | Use this instead |
-|---------------------|-------------------|------------------|
-| Split songs into multiple `.scd` files | `loadRelative`, `executeFile` | Add `// @include "01_synths.scd"` in your `.scd` file or pass `includeFiles` to `play_scd_file` / `export_scd_to_wav` |
-| Scan & load audio samples | `PathName`, `File` | Put samples in your workspace, list them with `list_audio_files`, and load via `load_audio_buffer` into `~mcpBuffers[\key]` |
-| Install or remove `sc3-plugins`, Quarks, or extension paths | `Quarks`, `LanguageConfig` | Call `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) |
-| Offline NRT audio export | `Score.recordNRT`, `prepareForRecord` | Call `export_scd_to_wav` or `export_wav` (`renderMode: "auto"` or `"nrt"`) |
+- **User advisory:** Keep tool-approval prompts enabled in your MCP client when opening untrusted `.scd` files or working with untrusted external prompts, and use an OS container/VM if you need hard isolation.
+- **Server & supply-chain safeguards (always active):**
+  - GitHub release downloads (`supercollider`, `sc3-plugins`) enforce HTTPS, strict host/repo validation, archive traversal/symlink checks, and SHA-256 verification by default.
+  - File-management tools (`create_scd_file`, `update_scd_file`, `play_scd_file`, `export_scd_to_wav`, `load_audio_buffer`, `add_skill_file`) are scoped to the active workspace root (`SUPERCOLLIDER_MCP_WORKSPACE`).
+  - `sclang`/`scsynth` child processes receive a minimal allowlisted environment (`buildSafeChildEnv`) so unrelated host secrets/tokens are not exposed.
 
-### 2. Scoped Opt-Ins (OSC, Quarks, Hardware)
-To enable specific capabilities without disabling the rest of the sandbox, either pass flags to `setup_engine` (`allowOSC: true`, `allowQuarks: true`, `allowHID: true`) **or** set environment variables in your MCP client config:
+### Ergonomic Helpers for LLMs
+| What you want to do | Built-in MCP helper |
+|---------------------|---------------------|
+| Split songs into multiple `.scd` files | Add `// @include "01_synths.scd"` in your `.scd` file or pass `includeFiles` to `play_scd_file` / `export_scd_to_wav` |
+| Scan & load workspace audio samples | Call `list_audio_files` and `load_audio_buffer` to populate `~mcpBuffers[\key]` (auto-included in NRT export) |
+| Install or remove `sc3-plugins`, Quarks, or extension paths | Call `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) |
+| Offline NRT audio export | Call `export_scd_to_wav` or `export_wav` (`renderMode: "auto"` or `"nrt"`) |
 
+### Environment Variables
 | Variable | Description |
 |----------|-------------|
 | `SUPERCOLLIDER_PATH` | Override auto-detected `sclang` path |
-| `SUPERCOLLIDER_MCP_WORKSPACE` | Override workspace root used for `.scd`, sample, and audio export paths |
-| `SUPERCOLLIDER_MCP_ALLOW_OSC` | Set `true` to allow `NetAddr` external OSC networking |
-| `SUPERCOLLIDER_MCP_ALLOW_QUARKS` | Set `true` to allow `Quarks` / `LanguageConfig` in evaluated `sclang` code |
-| `SUPERCOLLIDER_MCP_ALLOW_HID` | Set `true` to allow `SerialPort` / `HID` / `HIDFunc` hardware input |
-| `SUPERCOLLIDER_MCP_ALLOW_UNSAFE` | Set `true` to disable `sclang` static code checks completely (for trusted local scripts using `File`, `PathName`, `executeFile`, etc.) |
+| `SUPERCOLLIDER_MCP_WORKSPACE` | Override workspace root used by file-management tools (`.scd`, samples, audio exports) |
+| `SUPERCOLLIDER_RELEASE_TAG` | Pin a specific SuperCollider release tag when provisioning |
+| `SUPERCOLLIDER_EXPECTED_SHA256` | Pin an expected 64-hex SHA-256 digest for runtime archive verification |
+| `SUPERCOLLIDER_REQUIRE_CHECKSUM` | Set `false` only if you explicitly want to permit HTTPS downloads when an upstream release lacks a checksum asset |
 
 Example MCP client `env` block:
 ```json
 {
   "env": {
-    "SUPERCOLLIDER_MCP_WORKSPACE": "/path/to/my-music-project",
-    "SUPERCOLLIDER_MCP_ALLOW_OSC": "true"
+    "SUPERCOLLIDER_MCP_WORKSPACE": "/path/to/my-music-project"
   }
 }
 ```

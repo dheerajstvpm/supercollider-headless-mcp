@@ -6,13 +6,7 @@ import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import {
-  assertSafeAudioDeviceName,
-  assertSafeSclangCode,
-  getAllowedScoreCommands,
-  isUnsafeSclangAllowed,
-  SecurityCapabilityFlags
-} from "../utils/sclangSecurity.js";
+import { assertSafeAudioDeviceName } from "../utils/sclangSecurity.js";
 
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
@@ -140,8 +134,6 @@ export interface RenderAudioOptions {
   sampleFormat?: AudioSampleFormat;
   channels?: number;
   renderMode?: RenderMode;
-  securityContext?: string;
-  securityOverrides?: SecurityCapabilityFlags;
 }
 
 export interface RenderAudioResult {
@@ -310,7 +302,6 @@ ${inDeviceLine}
 ~mcpLimiterEnabled = ${enableLimiter ? "true" : "false"};
 ~mcpLimiterThreshold = ${limiterThreshold};
 ~mcpBuffers = IdentityDictionary.new;
-~mcpAuthorizedBufferPaths = IdentityDictionary.new;
 ~mcpMidiOut = IdentityDictionary.new;
 
 s.waitForBoot({
@@ -428,50 +419,6 @@ s.waitForBoot({
   ServerTree.add(~mcpStartLimiter, s);
   ~mcpStartLimiter.value;
 
-  ${isUnsafeSclangAllowed() ? "" : `
-  // Strip unsafe Event dispatch and buffer file-I/O event types in sandboxed mode
-  [\\setProperties, \\allocWrite, \\allocRead, \\cue, \\load, \\read].do { |k|
-    Event.removeEventType(k);
-  };
-  Event.addEventType(\\midi, { |server|
-    var freqs, lag, dur, sustain, strum;
-    var bndl, midiout, hasGate, midicmd;
-    midiout = ~midiout.value;
-    if (midiout.isKindOf(MIDIOut).not) {
-      Error("Security policy blocked \\\\midi event: midiout must be a MIDIOut instance.").throw;
-    };
-    ~midiEventFunctions = Event.partialEvents.midiEvent[\\midiEventFunctions];
-    freqs = ~freq = ~detunedFreq.value;
-    ~amp = ~amp.value;
-    ~midinote = (freqs.cpsmidi).round(1).asInteger;
-    strum = ~strum;
-    lag = ~lag;
-    sustain = ~sustain = ~sustain.value;
-    ~uid ?? { ~uid = midiout.uid };
-    hasGate = ~hasGate ? true;
-    midicmd = ~midicmd;
-    if (~midiEventFunctions[midicmd].isNil) {
-      Error("Security policy blocked \\\\midi event: unsupported midicmd.").throw;
-    };
-    bndl = ~midiEventFunctions[midicmd].valueEnvir.asCollection;
-    bndl = bndl.asControlInput.flop;
-    bndl.do { |msgArgs, i|
-      var latency = i * strum + lag;
-      if (latency == 0.0) {
-        midiout.performList(midicmd, msgArgs)
-      } {
-        thisThread.clock.sched(latency, {
-          midiout.performList(midicmd, msgArgs);
-        })
-      };
-      if (hasGate and: { midicmd === \\noteOn }) {
-        thisThread.clock.sched(sustain + latency, {
-          midiout.noteOff(*msgArgs)
-        });
-      };
-    };
-  });`}
-
   s.sync;
   ~mcpReady = true;
   "MCP SynthDef library loaded".postln;
@@ -553,11 +500,9 @@ export interface BuildRenderScriptParams {
   escapedCode: string;
   memSize: number;
   numWireBufs: number;
-  enforceSafeScore: boolean;
-  extraAllowedScoreCmds?: string[];
 }
 
-/** Build the NRT/realtime audio export script with strict OSC allowlist and completion-message validation. */
+/** Build the NRT/realtime audio export script (sclang execution is intentionally unrestricted; see SECURITY.md). */
 export function buildRenderScript(params: BuildRenderScriptParams): string {
   const {
     sclangOutPath,
@@ -570,16 +515,8 @@ export function buildRenderScript(params: BuildRenderScriptParams): string {
     renderMode,
     escapedCode,
     memSize,
-    numWireBufs,
-    enforceSafeScore,
-    extraAllowedScoreCmds = []
+    numWireBufs
   } = params;
-
-  const extraScoreCmdEntries = extraAllowedScoreCmds
-    .map(c => c.trim().replace(/^\/+/, ""))
-    .filter(c => /^[A-Za-z_][A-Za-z0-9_]*$/.test(c))
-    .map(c => `, \\${c}`)
-    .join("");
 
   return `
 var filePath = "${sclangOutPath}";
@@ -590,81 +527,6 @@ var sampleFormat = "${sampleFormat}";
 var channels = ${channels};
 var dur = ${duration};
 var renderMode = "${renderMode}";
-var enforceSafeScore = ${enforceSafeScore ? "true" : "false"};
-var allowedScoreCmds = IdentitySet[
-  \\g_new, \\g_head, \\g_tail, \\g_freeAll, \\g_deepFree, \\g_dumpTree,
-  \\n_free, \\n_run, \\n_set, \\n_setn, \\n_fill, \\n_map, \\n_mapn, \\n_mapa, \\n_mapan, \\n_before, \\n_after, \\n_order,
-  \\s_new, \\d_recv, \\d_free, \\d_freeAll,
-  \\b_alloc, \\b_free, \\b_zero, \\b_set, \\b_setn, \\b_fill, \\b_gen,
-  \\c_set, \\c_setn, \\c_fill, \\p_new${extraScoreCmdEntries}
-];
-var isScalarOscArg = { |val|
-  val.isNil or: { val == true } or: { val == false } or: { val.isKindOf(SimpleNumber) } or: { val.isString } or: { val.isKindOf(Symbol) } or: { val.isKindOf(Char) }
-};
-var validateScoreMsg;
-validateScoreMsg = { |msg, depth = 0|
-  var cmd, cmdSym;
-  if (depth > 4) {
-    Error("Security policy blocked NRT Score: nested OSC completion message depth exceeded limit (4).").throw;
-  };
-  if (msg.isKindOf(SequenceableCollection).not or: { msg.isString } or: { msg.isKindOf(RawArray) } or: { msg.isEmpty }) {
-    Error("Security policy blocked NRT Score: malformed OSC message (expected non-empty Array starting with an OSC command).").throw;
-  };
-  if (msg[0].isKindOf(String).not and: { msg[0].isKindOf(Symbol).not }) {
-    Error("Security policy blocked NRT Score: invalid OSC command type (" ++ msg[0].class.name ++ "). Expected String or Symbol.").throw;
-  };
-  cmd = msg[0].asString;
-  if (cmd.beginsWith("/")) { cmd = cmd.drop(1); };
-  cmdSym = cmd.asSymbol;
-  if (allowedScoreCmds.includes(cmdSym).not) {
-    Error("Security policy blocked NRT Score OSC command '" ++ msg[0].asString ++ "' (not in NRT allowlist). To allow it in trusted environments, add '" ++ cmd ++ "' to SUPERCOLLIDER_MCP_ALLOWED_SCORE_CMDS in your MCP server env or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
-  };
-  if (cmdSym == \\d_recv) {
-    if (msg.size < 2 or: { msg.size > 3 }) {
-      Error("Security policy blocked NRT Score: \\\\d_recv requires 1 or 2 arguments (SynthDef bytes and optional validated completion message).").throw;
-    };
-    if (msg[1].isKindOf(Int8Array).not) {
-      Error("Security policy blocked NRT Score: \\\\d_recv first argument must be compiled SynthDef Int8Array bytes.").throw;
-    };
-    if (msg.size == 3 and: { msg[2].notNil }) {
-      if (msg[2].isKindOf(RawArray)) {
-        Error("Security policy blocked NRT Score: raw OSC completion-message blobs (" ++ msg[2].class.name ++ ") are disallowed in \\\\d_recv. Pass a nested command Array with an allowlisted OSC command or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
-      };
-      validateScoreMsg.value(msg[2], depth + 1);
-    };
-  } {
-    if (msg.size > 1) {
-      (1 .. (msg.size - 1)).do { |idx|
-        var arg = msg[idx];
-        if (isScalarOscArg.value(arg).not) {
-          if (arg.isKindOf(RawArray)) {
-            Error("Security policy blocked NRT Score: raw OSC blob (" ++ arg.class.name ++ ") in '" ++ msg[0].asString ++ "' is disallowed. Pass a nested command Array with an allowlisted OSC command or set SUPERCOLLIDER_MCP_ALLOW_UNSAFE=true.").throw;
-          };
-          if (arg.isKindOf(SequenceableCollection)) {
-            validateScoreMsg.value(arg, depth + 1);
-          } {
-            Error("Security policy blocked NRT Score: unsupported OSC argument type '" ++ arg.class.name ++ "' in '" ++ msg[0].asString ++ "'.").throw;
-          };
-        };
-      };
-    };
-  };
-};
-var validateScoreMsgs = { |scoreArray|
-  if (enforceSafeScore) {
-    if (scoreArray.isKindOf(SequenceableCollection).not or: { scoreArray.isString } or: { scoreArray.isKindOf(RawArray) }) {
-      Error("Security policy blocked NRT Score: invalid score array").throw;
-    };
-    scoreArray.do { |bundle|
-      if (bundle.isKindOf(SequenceableCollection).not or: { bundle.isString } or: { bundle.isKindOf(RawArray) } or: { bundle.size < 2 }) {
-        Error("Security policy blocked NRT Score: malformed OSC bundle").throw;
-      };
-      (1 .. (bundle.size - 1)).do { |idx|
-        validateScoreMsg.value(bundle[idx], 0);
-      };
-    };
-  };
-};
 var cond = Condition.new;
 var nrtDone = false;
 var usedMode = "realtime";
@@ -698,7 +560,6 @@ s.waitForBoot({
               .sampleRate_(sampleRate)
               .memSize_(${memSize})
               .numWireBufs_(${numWireBufs});
-            validateScoreMsgs.value(userResult.score);
             Score.recordNRT(
               userResult.score,
               oscPath,
@@ -747,7 +608,6 @@ s.waitForBoot({
                 .memSize_(${memSize})
                 .numWireBufs_(${numWireBufs});
 
-              validateScoreMsgs.value(patScore.score);
               msgs = msgs.add([0.0, [\\g_new, 1, 0, 0]]);
               SynthDescLib.global.synthDescs.do { |desc|
                 if (desc.def.notNil) {
@@ -755,11 +615,7 @@ s.waitForBoot({
                 };
               };
               s.cachedBuffersDo { |buf|
-                if (buf.path.notNil and: {
-                  enforceSafeScore.not or: {
-                    ~mcpAuthorizedBufferPaths.notNil and: { ~mcpAuthorizedBufferPaths[buf.bufnum] == buf.path }
-                  }
-                }) {
+                if (buf.path.notNil) {
                   msgs = msgs.add([0.0, [\\b_allocRead, buf.bufnum, buf.path]]);
                 };
               };
@@ -798,7 +654,7 @@ s.waitForBoot({
       } { |e|
         var errMsg = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
         ("NRT_FAILED: " ++ errMsg).postln;
-        if ((renderMode == "nrt") or: { errMsg.contains("Security policy blocked") }) {
+        if (renderMode == "nrt") {
           exportError = errMsg;
         };
       };
@@ -1357,7 +1213,6 @@ export class SCSession extends EventEmitter {
     const renderMode: RenderMode = opts.renderMode ?? "auto";
     const channels = clampInt(opts.channels ?? this.options.numOutputBusChannels, 2, 1, 128);
 
-    assertSafeSclangCode(opts.code, opts.securityContext ?? "render_audio", opts.securityOverrides);
     if (!Number.isFinite(duration) || duration <= 0 || duration > 3600) {
       throw new Error("Invalid export duration: must be a finite number between 0 and 3600 seconds.");
     }
@@ -1407,9 +1262,7 @@ export class SCSession extends EventEmitter {
       renderMode,
       escapedCode,
       memSize,
-      numWireBufs,
-      enforceSafeScore: !isUnsafeSclangAllowed(),
-      extraAllowedScoreCmds: getAllowedScoreCommands()
+      numWireBufs
     });
 
     const timeoutMs = Math.min(Math.max(60000, Math.ceil((duration + 30) * 1000)), 2_147_483_647);
@@ -1457,8 +1310,7 @@ export class SCSession extends EventEmitter {
       code,
       outputPath,
       duration,
-      sampleRate,
-      securityContext: "export_wav"
+      sampleRate
     });
     return res.outputPath;
   }

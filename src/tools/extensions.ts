@@ -19,10 +19,7 @@ import {
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
 import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import {
-  assertChecksumDownloadPolicy,
-  assertHostCapabilityAuthorized
-} from "../utils/sclangSecurity.js";
+import { assertChecksumDownloadPolicy } from "../utils/sclangSecurity.js";
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
 const SC3_PLUGINS_REPO_PREFIX = "/supercollider/sc3-plugins/";
@@ -85,18 +82,6 @@ async function restartSessionIfNeeded(recompile: boolean) {
 }
 
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
-  if (args.action !== "list") {
-    const req =
-      args.action === "add_include_path" || args.action === "remove_include_path"
-        ? "LanguageConfig include path modifications"
-        : args.action === "install_sc3_plugins" || args.action === "uninstall_sc3_plugins"
-          ? "installing or removing native sc3-plugins extensions"
-          : "Quarks installation/removal";
-    assertHostCapabilityAuthorized("quarks", `manage_extensions (${args.action})`, req, {
-      allowSessionFlag: true
-    });
-  }
-
   if (args.action === "install_sc3_plugins") {
     assertChecksumDownloadPolicy(
       { requireChecksum: args.requireChecksum, expectedSha256: args.expectedSha256 },

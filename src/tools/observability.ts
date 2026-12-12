@@ -340,14 +340,11 @@ export async function loadAudioBuffer(args: z.infer<typeof LOAD_AUDIO_BUFFER_SCH
     var oldBuf = ~mcpBuffers[\\${key}];
     var buf;
     if (oldBuf.notNil) {
-      if (~mcpAuthorizedBufferPaths.notNil) { ~mcpAuthorizedBufferPaths.removeAt(oldBuf.bufnum); };
       try { oldBuf.free; } {};
     };
     buf = ${readExpr};
     cond.hang;
     ~mcpBuffers[\\${key}] = buf;
-    if (~mcpAuthorizedBufferPaths.isNil) { ~mcpAuthorizedBufferPaths = IdentityDictionary.new; };
-    ~mcpAuthorizedBufferPaths[buf.bufnum] = "${scPath}";
     (
       key: "${key}",
       expr: "~mcpBuffers[\\\\${key}]",

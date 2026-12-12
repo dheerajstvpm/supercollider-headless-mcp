@@ -11,6 +11,7 @@
     "dist",
     "SKILL.md",
     "README.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {
