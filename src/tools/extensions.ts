@@ -308,7 +308,7 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
 export const EXTENSION_TOOLS = [
   {
     name: "manage_extensions",
-    description: "List installed extensions/Quarks, install or uninstall official sc3-plugins (JPverb, Greyhole, Decimator, MdaPiano, etc.), add/remove workspace extension directories, or install/uninstall Quarks.",
+    description: "List installed extensions/Quarks, install or uninstall official sc3-plugins (HTTPS + SHA-256 verified), add/remove workspace extension directories, or install/uninstall Quarks (note: install_quark invokes SuperCollider's Quarks.install, which clones unpinned upstream git repositories).",
     inputSchema: {
       type: "object",
       properties: {

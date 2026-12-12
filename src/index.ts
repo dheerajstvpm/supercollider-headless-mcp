@@ -11,7 +11,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { provisionRuntime } from "./runtime/provisioner.js";
+import { provisionRuntime, readResponseBufferWithLimit } from "./runtime/provisioner.js";
 import { handleCliFlags } from "./cli/uninstall.js";
 import {
   ensureGlobalSession,
@@ -821,6 +821,9 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       { requireChecksum, expectedSha256: args.expectedSha256 },
       "setup_engine"
     );
+    if (args.forceReprovision) {
+      await shutdownGlobalSession();
+    }
     const runtime = await provisionRuntime(args.forceReprovision, {
       releaseTag: args.releaseTag,
       expectedSha256: args.expectedSha256,
@@ -1009,7 +1012,8 @@ Generate all three files as separate create_scd_file calls. Start with 01_synths
       if (!response.ok) {
         throw new Error(`npm registry error: ${response.status}`);
       }
-      return await response.json() as T;
+      const buf = await readResponseBufferWithLimit(response, 5 * 1024 * 1024, "npm registry response");
+      return JSON.parse(buf.toString("utf-8")) as T;
     }
     throw new Error(`Too many redirects while fetching ${initialUrl}`);
   }

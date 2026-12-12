@@ -1,6 +1,6 @@
 import { spawn, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, chmodSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, chmodSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -1237,13 +1237,7 @@ export class SCSession extends EventEmitter {
       mkdirSync(outDir, { recursive: true });
     }
 
-    const oscTempDir = join(homedir(), ".supercollider-mcp", "tmp");
-    if (!existsSync(oscTempDir)) {
-      mkdirSync(oscTempDir, { recursive: true });
-    }
-    assertNotSymlink(oscTempDir);
-    const oscFilePath = join(oscTempDir, `nrt_${randomUUID()}.osc`);
-    assertNotSymlink(oscFilePath);
+    const { oscFilePath, cleanupDir } = prepareOscTempFilePath();
 
     const sclangOutPath = toSclangPath(safeOutputPath);
     const sclangOscPath = toSclangPath(oscFilePath);
@@ -1271,6 +1265,9 @@ export class SCSession extends EventEmitter {
       result = await this.evaluate(renderScript, timeoutMs);
     } finally {
       rmSync(oscFilePath, { force: true });
+      if (cleanupDir) {
+        rmSync(cleanupDir, { recursive: true, force: true });
+      }
     }
     if (result.error) throw new Error(result.error);
 
@@ -1349,7 +1346,52 @@ export class SCSession extends EventEmitter {
 }
 
 let globalSession: SCSession | null = null;
-let pendingSessionPromise: Promise<SCSession> | null = null;
+let sessionLifecycleQueue: Promise<void> = Promise.resolve();
+
+function runSerializedLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+  const run = sessionLifecycleQueue.then(fn, fn);
+  sessionLifecycleQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+export function prepareOscTempFilePath(
+  oscTempDir: string = join(homedir(), ".supercollider-mcp", "tmp"),
+  fallbackTmpBase: string = tmpdir()
+): { oscFilePath: string; cleanupDir: string | null } {
+  try {
+    if (!existsSync(oscTempDir)) {
+      mkdirSync(oscTempDir, { recursive: true });
+    }
+    assertNotSymlink(oscTempDir);
+    if (!lstatSync(oscTempDir).isDirectory()) {
+      const err = new Error(`Not a directory: ${oscTempDir}`) as NodeJS.ErrnoException;
+      err.code = "ENOTDIR";
+      throw err;
+    }
+    accessSync(oscTempDir, constants.W_OK);
+    const oscFilePath = join(oscTempDir, `nrt_${randomUUID()}.osc`);
+    assertNotSymlink(oscFilePath);
+    return { oscFilePath, cleanupDir: null };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES" && code !== "EROFS" && code !== "ENOTDIR") {
+      throw err;
+    }
+    const fallbackDir = mkdtempSync(join(fallbackTmpBase, "supercollider-mcp-nrt-"));
+    try {
+      chmodSync(fallbackDir, 0o700);
+    } catch {
+      // ignore on filesystems without POSIX mode support
+    }
+    return {
+      oscFilePath: join(fallbackDir, `nrt_${randomUUID()}.osc`),
+      cleanupDir: fallbackDir
+    };
+  }
+}
 
 function sessionOptionsDiffer(current: SessionOptions, next?: Partial<SessionOptions>): boolean {
   if (!next) return false;
@@ -1395,15 +1437,7 @@ export async function getOrCreateSession(
   options?: Partial<SessionOptions>,
   forceRestart: boolean = false
 ): Promise<SCSession> {
-  if (pendingSessionPromise) {
-    try {
-      await pendingSessionPromise;
-    } catch {
-      // Previous auto-boot failed; proceed with explicit session creation
-    }
-  }
-
-  return await createOrReuseSession(runtime, options, forceRestart);
+  return await runSerializedLifecycle(() => createOrReuseSession(runtime, options, forceRestart));
 }
 
 /**
@@ -1415,18 +1449,13 @@ export async function ensureGlobalSession(): Promise<SCSession> {
     return globalSession;
   }
 
-  if (pendingSessionPromise) {
-    return await pendingSessionPromise;
-  }
-
-  pendingSessionPromise = (async () => {
+  return await runSerializedLifecycle(async () => {
+    if (globalSession && globalSession.isRunning()) {
+      return globalSession;
+    }
     const runtime = await provisionRuntime(false);
     return await createOrReuseSession(runtime);
-  })().finally(() => {
-    pendingSessionPromise = null;
   });
-
-  return await pendingSessionPromise;
 }
 
 export function getGlobalSession(): SCSession | null {
@@ -1434,18 +1463,12 @@ export function getGlobalSession(): SCSession | null {
 }
 
 export async function shutdownGlobalSession(): Promise<boolean> {
-  if (pendingSessionPromise) {
-    try {
-      await pendingSessionPromise;
-    } catch {
-      // Ignore boot errors during shutdown
+  return await runSerializedLifecycle(async () => {
+    if (globalSession) {
+      await globalSession.shutdown();
+      globalSession = null;
+      return true;
     }
-  }
-
-  if (globalSession) {
-    await globalSession.shutdown();
-    globalSession = null;
-    return true;
-  }
-  return false;
+    return false;
+  });
 }

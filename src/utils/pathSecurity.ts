@@ -188,6 +188,11 @@ export function resolveSafeWorkspacePath(
   const workspaceRoot = getWorkspaceRoot();
 
   let target = trimmed;
+  assertNoUnsafeUncAccess(workspaceRoot, target, inputPath);
+  const targetWithoutDrive = target.replace(/^[A-Za-z]:/, "");
+  if (targetWithoutDrive.includes(":")) {
+    throw new Error(`Access denied: file path '${inputPath}' contains disallowed ':' character.`);
+  }
   if (options.allowedExtensions && options.allowedExtensions.length > 0) {
     const ext = extname(target).toLowerCase();
     const allowed = options.allowedExtensions.map(e => e.toLowerCase());
@@ -222,6 +227,9 @@ export function resolveSafeWorkspacePath(
   }
 
   const relPath = relative(workspaceRoot, canonical);
+  if (relPath.includes(":")) {
+    throw new Error(`Access denied: path '${inputPath}' contains disallowed ':' character.`);
+  }
 
   if (hasBlockedSegmentOrTarget(canonical, relPath)) {
     throw new Error(`Access denied: path '${inputPath}' targets a restricted directory or file.`);

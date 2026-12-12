@@ -43,7 +43,10 @@ import {
   buildStartupCode,
   buildEvalWrapper,
   buildRenderScript,
-  prepareManagedSessionDirs
+  getOrCreateSession,
+  prepareManagedSessionDirs,
+  prepareOscTempFilePath,
+  shutdownGlobalSession
 } from "../dist/engine/scSession.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
 import { spawn } from "node:child_process";
@@ -84,6 +87,9 @@ describe("pathSecurity", () => {
     assert.throws(() => resolveSafeWorkspacePath("//attacker.example/share/evil.scd"), /UNC or device-namespace/);
     assert.throws(() => resolveSafeWorkspacePath("\\\\?\\C:\\Windows\\win.scd"), /UNC or device-namespace/);
     assert.throws(() => resolveSafeWorkspacePath("\\\\.\\pipe\\evil.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("startup.scd:hidden.scd"), /disallowed ':'/);
+    assert.throws(() => resolveSafeWorkspacePath(".git:hidden.scd"), /disallowed ':'/);
+    assert.throws(() => resolveSafeWorkspacePath("tracks/bass.scd:stream"), /disallowed ':'/);
   });
 
   it("blocks dangling directory junction/symlink escape", (t) => {
@@ -845,8 +851,36 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       assert.notEqual(first.tempFallbackDir, join(fallbackParent, "supercollider-mcp"));
       assert.equal(existsSync(first.managedConfPath), true);
       assert.equal(existsSync(first.synthDefDir), true);
+
+      const oscFallback = prepareOscTempFilePath(blockingFile, fallbackParent);
+      assert.ok(oscFallback.cleanupDir);
+      assert.ok(oscFallback.oscFilePath.startsWith(oscFallback.cleanupDir));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent getOrCreateSession calls on the session lifecycle queue", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-serial-"));
+    try {
+      const dummyBin = join(tempRoot, "missing-sclang");
+      const runtime = {
+        sclangPath: dummyBin,
+        scsynthPath: dummyBin,
+        scDir: tempRoot,
+        version: "test",
+        isManaged: false
+      };
+
+      const results = await Promise.allSettled([
+        getOrCreateSession(runtime, { startupTimeoutMs: 100 }),
+        getOrCreateSession(runtime, { startupTimeoutMs: 100 })
+      ]);
+      assert.equal(results[0]!.status, "rejected");
+      assert.equal(results[1]!.status, "rejected");
+      await shutdownGlobalSession();
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 

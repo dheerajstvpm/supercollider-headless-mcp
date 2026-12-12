@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc",
     "test": "node --test src/security.test.ts src/features.test.ts",
-    "prepublishOnly": "npm run build",
+    "prepublishOnly": "pnpm run build",
     "release": "pnpm run build && pnpm test && npm version patch && git push --follow-tags"
   },
   "keywords": [
