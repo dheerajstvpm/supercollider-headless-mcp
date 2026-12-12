@@ -23,6 +23,8 @@ import {
   assertSafeAudioDeviceName
 } from "../dist/utils/sclangSecurity.js";
 import {
+  downloadGitHubAssetBuffer,
+  resolveArchiveChecksumPlan,
   validateGitHubAssetUrl,
   parseSha256FromText,
   verifyArchiveIntegrity,
@@ -76,6 +78,10 @@ describe("pathSecurity", () => {
     assert.throws(() => resolveSafeWorkspacePath(".ssh/key.scd"), /restricted/);
     assert.throws(() => resolveSafeWorkspacePath("startup.scd"), /restricted/);
     assert.throws(() => resolveSafeWorkspacePath("startup.sc"), /restricted/);
+    assert.throws(() => resolveSafeWorkspacePath("\\\\attacker.example\\share\\evil.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("//attacker.example/share/evil.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("\\\\?\\C:\\Windows\\win.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("\\\\.\\pipe\\evil.scd"), /UNC or device-namespace/);
   });
 
   it("blocks dangling directory junction/symlink escape", (t) => {
@@ -340,10 +346,23 @@ describe("provisioner security", () => {
     );
   });
 
-  it("validates zip entries against path traversal, absolute paths, and symlinks", () => {
-    const buildZipBuffer = (entries: Array<{ name: string; hostOs?: number; externalAttrs?: number }>) => {
+  it("validates zip entries against path traversal, absolute paths, symlinks, entry-count mismatches, and LFH mismatches", () => {
+    const buildZipBuffer = (
+      entries: Array<{ name: string; lfhName?: string; hostOs?: number; externalAttrs?: number }>,
+      overrides: { totalEntries?: number; diskEntries?: number; extraCdBytes?: number } = {}
+    ) => {
+      const lfhChunks: Buffer[] = [];
       const cdChunks: Buffer[] = [];
+      let lfhOffset = 0;
       for (const entry of entries) {
+        const lfhNameBuf = Buffer.from(entry.lfhName ?? entry.name, "utf-8");
+        const lfh = Buffer.alloc(30 + lfhNameBuf.length, 0);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(lfhNameBuf.length, 26);
+        lfhNameBuf.copy(lfh, 30);
+        lfhChunks.push(lfh);
+
         const nameBuf = Buffer.from(entry.name, "utf-8");
         const hdr = Buffer.alloc(46 + nameBuf.length, 0);
         hdr.writeUInt32LE(0x02014b50, 0);
@@ -351,17 +370,24 @@ describe("provisioner security", () => {
         hdr.writeUInt16LE(20, 6);
         hdr.writeUInt16LE(nameBuf.length, 28);
         hdr.writeUInt32LE(entry.externalAttrs ?? 0, 38);
+        hdr.writeUInt32LE(lfhOffset, 42);
         nameBuf.copy(hdr, 46);
         cdChunks.push(hdr);
+
+        lfhOffset += lfh.length;
       }
-      const cd = Buffer.concat(cdChunks);
+      const lfhAll = Buffer.concat(lfhChunks);
+      const cdBase = Buffer.concat(cdChunks);
+      const cd = overrides.extraCdBytes
+        ? Buffer.concat([cdBase, Buffer.alloc(overrides.extraCdBytes, 0)])
+        : cdBase;
       const eocd = Buffer.alloc(22, 0);
       eocd.writeUInt32LE(0x06054b50, 0);
-      eocd.writeUInt16LE(entries.length, 8);
-      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt16LE(overrides.diskEntries ?? entries.length, 8);
+      eocd.writeUInt16LE(overrides.totalEntries ?? entries.length, 10);
       eocd.writeUInt32LE(cd.length, 12);
-      eocd.writeUInt32LE(0, 16);
-      return Buffer.concat([cd, eocd]);
+      eocd.writeUInt32LE(lfhAll.length, 16);
+      return Buffer.concat([lfhAll, cd, eocd]);
     };
 
     assert.doesNotThrow(() => validateZipEntries(buildZipBuffer([{ name: "SuperCollider/sclang.exe" }])));
@@ -375,6 +401,81 @@ describe("provisioner security", () => {
         ),
       /symlink/
     );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/evil_link_dos", hostOs: 0, externalAttrs: (0o120777 << 16) >>> 0 }])
+        ),
+      /symlink/
+    );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt" }], { diskEntries: 2, totalEntries: 1 })
+        ),
+      /mismatched Central Directory entry counts/
+    );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt" }], { extraCdBytes: 12 })
+        ),
+      /trailing Central Directory bytes/
+    );
+    assert.throws(
+      () =>
+        validateZipEntries(
+          buildZipBuffer([{ name: "SuperCollider/ok.txt", lfhName: "../evil.txt" }])
+        ),
+      /Local File Header mismatch/
+    );
+  });
+
+  it("checks checksum plan before download and enforces download size limits", async () => {
+    assert.throws(
+      () => resolveArchiveChecksumPlan([], "SuperCollider.zip", { requireChecksum: true }, "test"),
+      /Checksum verification required/
+    );
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () =>
+        new Response("x", { status: 200, headers: { "content-length": "2048" } });
+      await assert.rejects(
+        () =>
+          downloadGitHubAssetBuffer(
+            "https://objects.githubusercontent.com/assets/test.zip",
+            5000,
+            "/supercollider/supercollider/",
+            1024
+          ),
+        /exceeding size limit/
+      );
+
+      globalThis.fetch = async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(700));
+              controller.enqueue(new Uint8Array(700));
+              controller.close();
+            }
+          }),
+          { status: 200 }
+        );
+      await assert.rejects(
+        () =>
+          downloadGitHubAssetBuffer(
+            "https://objects.githubusercontent.com/assets/test.zip",
+            5000,
+            "/supercollider/supercollider/",
+            1024
+          ),
+        /exceeding size limit/
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it("skips symlinked parent config directories during uninstall --remove-local-config", (t) => {

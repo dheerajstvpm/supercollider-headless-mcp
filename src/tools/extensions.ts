@@ -10,11 +10,12 @@ import {
 } from "../engine/scSession.js";
 import {
   assertNoEscapingSymlinks,
+  downloadGitHubAssetBuffer,
   extractArchive,
   fetchGitHubApiJson,
-  fetchGitHubAssetWithValidatedRedirects,
   getArchName,
   getPlatformInfo,
+  resolveArchiveChecksumPlan,
   validateGitHubAssetUrl,
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
@@ -242,11 +243,18 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
       throw new Error(`Unsafe sc3-plugins archive name: ${archiveName}`);
     }
 
-    const dlRes = await fetchGitHubAssetWithValidatedRedirects(assetUrl, 300_000, undefined, SC3_PLUGINS_REPO_PREFIX);
-    if (!dlRes.ok) {
-      throw new Error(`Failed to download sc3-plugins: HTTP ${dlRes.status}`);
-    }
-    const archiveBuffer = Buffer.from(await dlRes.arrayBuffer());
+    resolveArchiveChecksumPlan(
+      release.assets,
+      archiveName,
+      {
+        expectedSha256: args.expectedSha256,
+        requireChecksum: args.requireChecksum ?? true,
+        allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX
+      },
+      `install_sc3_plugins (${archiveName})`
+    );
+
+    const archiveBuffer = await downloadGitHubAssetBuffer(assetUrl, 300_000, SC3_PLUGINS_REPO_PREFIX);
 
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, {
       expectedSha256: args.expectedSha256,

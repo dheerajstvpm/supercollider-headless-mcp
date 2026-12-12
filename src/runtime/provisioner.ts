@@ -42,6 +42,8 @@ const ALLOWED_GITHUB_ASSET_HOSTS = new Set([
   "github-releases.githubusercontent.com"
 ]);
 const MAX_REDIRECT_HOPS = 5;
+export const MAX_ARCHIVE_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
 
 export function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
   const p = getPlatform();
@@ -198,10 +200,91 @@ function findAssetUrl(assets: Array<{ name: string; browser_download_url: string
   return asset.browser_download_url;
 }
 
-async function downloadToBuffer(url: string): Promise<Buffer> {
-  const response = await fetchGitHubAssetWithValidatedRedirects(url, 300_000);
-  if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
+export async function downloadGitHubAssetBuffer(
+  url: string,
+  timeoutMs: number = 300_000,
+  allowedRepoPrefix: string = "/supercollider/supercollider/",
+  maxBytes: number = MAX_ARCHIVE_DOWNLOAD_BYTES
+): Promise<Buffer> {
+  const response = await fetchGitHubAssetWithValidatedRedirects(url, timeoutMs, undefined, allowedRepoPrefix);
+  if (!response.ok) throw new Error(`Download failed: HTTP ${response.status}`);
+
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      throw new Error(`Refusing archive download exceeding size limit (${declaredBytes} > ${maxBytes} bytes).`);
+    }
+  }
+
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Refusing archive download exceeding size limit (${buf.length} > ${maxBytes} bytes).`);
+    }
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Refusing archive download exceeding size limit (> ${maxBytes} bytes).`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+export function resolveArchiveChecksumPlan(
+  assets: Array<{ name: string; browser_download_url: string }>,
+  archiveName: string,
+  options: ProvisionOptions = {},
+  contextLabel: string = `verify_archive (${archiveName})`
+): {
+  configuredSha?: string;
+  checksumAsset?: { name: string; browser_download_url: string };
+  requireChecksum: boolean;
+} {
+  assertChecksumDownloadPolicy(options, contextLabel);
+
+  const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim().toLowerCase();
+  if (configuredSha) {
+    if (!/^[a-f0-9]{64}$/.test(configuredSha)) {
+      throw new Error("Invalid expected SHA-256 checksum: must be 64 hexadecimal characters.");
+    }
+    return { configuredSha, requireChecksum: true };
+  }
+
+  const lowerArchive = archiveName.toLowerCase();
+  const checksumAsset = assets.find(a => {
+    const lower = a.name.toLowerCase();
+    return lower === `${lowerArchive}.sha256` || /^sha256sums(\.txt)?$/.test(lower);
+  });
+
+  const requireChecksumEnv = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"]?.trim().toLowerCase();
+  const envEnforcesChecksum = requireChecksumEnv === "1" || requireChecksumEnv === "true";
+  const envAllowsUnverified = requireChecksumEnv === "0" || requireChecksumEnv === "false";
+  const requireChecksum = envEnforcesChecksum
+    ? true
+    : options.requireChecksum !== undefined
+      ? options.requireChecksum
+      : !envAllowsUnverified;
+
+  if (!checksumAsset?.browser_download_url && requireChecksum) {
+    throw new Error(
+      `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured. Provide expectedSha256, install SuperCollider locally, or set SUPERCOLLIDER_REQUIRE_CHECKSUM=false to permit unverified HTTPS download.`
+    );
+  }
+
+  return { checksumAsset, requireChecksum };
 }
 
 export function parseSha256FromText(text: string, archiveName: string): string | null {
@@ -225,41 +308,17 @@ export async function verifyArchiveIntegrity(
   archiveBuffer: Buffer,
   options: ProvisionOptions = {}
 ): Promise<{ sha256: string; checksumVerified: boolean; integrityWarning?: string }> {
-  assertChecksumDownloadPolicy(options, `verify_archive (${archiveName})`);
+  const plan = resolveArchiveChecksumPlan(assets, archiveName, options, `verify_archive (${archiveName})`);
   const actualHex = createHash("sha256").update(archiveBuffer).digest("hex").toLowerCase();
 
-  const configuredSha = (options.expectedSha256 ?? process.env["SUPERCOLLIDER_EXPECTED_SHA256"])?.trim().toLowerCase();
-  if (configuredSha) {
-    if (!/^[a-f0-9]{64}$/.test(configuredSha)) {
-      throw new Error("Invalid expected SHA-256 checksum: must be 64 hexadecimal characters.");
-    }
-    if (actualHex !== configuredSha) {
-      throw new Error(`SHA-256 checksum mismatch for ${archiveName}: expected ${configuredSha}, got ${actualHex}`);
+  if (plan.configuredSha) {
+    if (actualHex !== plan.configuredSha) {
+      throw new Error(`SHA-256 checksum mismatch for ${archiveName}: expected ${plan.configuredSha}, got ${actualHex}`);
     }
     return { sha256: actualHex, checksumVerified: true };
   }
 
-  const lowerArchive = archiveName.toLowerCase();
-  const checksumAsset = assets.find(a => {
-    const lower = a.name.toLowerCase();
-    return lower === `${lowerArchive}.sha256` || /^sha256sums(\.txt)?$/.test(lower);
-  });
-
-  const requireChecksumEnv = process.env["SUPERCOLLIDER_REQUIRE_CHECKSUM"]?.trim().toLowerCase();
-  const envEnforcesChecksum = requireChecksumEnv === "1" || requireChecksumEnv === "true";
-  const envAllowsUnverified = requireChecksumEnv === "0" || requireChecksumEnv === "false";
-  const requireChecksum = envEnforcesChecksum
-    ? true
-    : options.requireChecksum !== undefined
-      ? options.requireChecksum
-      : !envAllowsUnverified;
-
-  if (!checksumAsset?.browser_download_url) {
-    if (requireChecksum) {
-      throw new Error(
-        `Checksum verification required, but no SHA-256 asset was found for ${archiveName} and no expectedSha256 was configured. Provide expectedSha256, install SuperCollider locally, or set SUPERCOLLIDER_REQUIRE_CHECKSUM=false to permit unverified HTTPS download.`
-      );
-    }
+  if (!plan.checksumAsset?.browser_download_url) {
     return {
       sha256: actualHex,
       checksumVerified: false,
@@ -268,19 +327,19 @@ export async function verifyArchiveIntegrity(
   }
 
   const res = await fetchGitHubAssetWithValidatedRedirects(
-    checksumAsset.browser_download_url,
+    plan.checksumAsset.browser_download_url,
     15_000,
     undefined,
     options.allowedRepoPrefix
   );
   if (!res.ok) {
-    throw new Error(`Failed to download SHA-256 checksum asset ${checksumAsset.name}: HTTP ${res.status}`);
+    throw new Error(`Failed to download SHA-256 checksum asset ${plan.checksumAsset.name}: HTTP ${res.status}`);
   }
 
   const text = await res.text();
   const expectedHex = parseSha256FromText(text, archiveName);
   if (!expectedHex) {
-    throw new Error(`Checksum asset ${checksumAsset.name} did not contain a valid SHA-256 entry for ${archiveName}`);
+    throw new Error(`Checksum asset ${plan.checksumAsset.name} did not contain a valid SHA-256 entry for ${archiveName}`);
   }
 
   if (actualHex !== expectedHex) {
@@ -441,18 +500,24 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     throw new Error("Refusing zip archive without a valid End of Central Directory header.");
   }
 
+  const diskEntries = zipBuffer.readUInt16LE(eocdOffset + 8);
   const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
   const cdSize = zipBuffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
 
-  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+  if (totalEntries === 0xffff || diskEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
     throw new Error("Refusing unsupported Zip64 archive during pre-extraction validation.");
+  }
+
+  if (diskEntries !== totalEntries) {
+    throw new Error("Refusing malformed zip archive with mismatched Central Directory entry counts.");
   }
 
   if (cdOffset + cdSize > eocdOffset) {
     throw new Error("Refusing malformed zip archive with out-of-bounds Central Directory.");
   }
 
+  let totalUncompressedBytes = 0;
   let pos = cdOffset;
   for (let idx = 0; idx < totalEntries; idx++) {
     if (pos + 46 > cdOffset + cdSize) {
@@ -463,12 +528,17 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error("Refusing malformed zip Central Directory signature.");
     }
 
-    const versionMadeBy = zipBuffer.readUInt16LE(pos + 4);
-    const hostOs = versionMadeBy >> 8;
+    const uncompressedSize = zipBuffer.readUInt32LE(pos + 24);
     const fileNameLen = zipBuffer.readUInt16LE(pos + 28);
     const extraLen = zipBuffer.readUInt16LE(pos + 30);
     const commentLen = zipBuffer.readUInt16LE(pos + 32);
     const externalAttrs = zipBuffer.readUInt32LE(pos + 38);
+    const localHeaderOffset = zipBuffer.readUInt32LE(pos + 42);
+
+    totalUncompressedBytes += uncompressedSize;
+    if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error(`Refusing zip archive exceeding uncompressed size limit (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes).`);
+    }
 
     const nameStart = pos + 46;
     const nextPos = nameStart + fileNameLen + extraLen + commentLen;
@@ -486,11 +556,28 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     if (entryName.split(/[\\/]/).includes("..")) {
       throw new Error(`Refusing zip archive entry with path traversal: ${entryName}`);
     }
-    if ((hostOs === 3 || hostOs === 19) && (((externalAttrs >>> 16) & 0o170000) === 0o120000)) {
+    if (((externalAttrs >>> 16) & 0o170000) === 0o120000) {
       throw new Error(`Refusing zip archive symlink entry: ${entryName}`);
     }
 
+    if (localHeaderOffset + 30 <= cdOffset && zipBuffer.readUInt32LE(localHeaderOffset) === 0x04034b50) {
+      const lfhNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
+      if (localHeaderOffset + 30 + lfhNameLen > cdOffset) {
+        throw new Error(`Refusing truncated zip Local File Header for entry: ${entryName}`);
+      }
+      const lfhName = zipBuffer
+        .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + lfhNameLen)
+        .toString("utf-8");
+      if (lfhName !== entryName) {
+        throw new Error(`Refusing zip archive with Local File Header mismatch: '${lfhName}' vs '${entryName}'.`);
+      }
+    }
+
     pos = nextPos;
+  }
+
+  if (pos !== cdOffset + cdSize) {
+    throw new Error("Refusing malformed zip archive with trailing Central Directory bytes.");
   }
 }
 
@@ -753,7 +840,8 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
     const archiveName = extractSafeArchiveName(assetUrl, plt);
     const archivePath = join(stageDir, archiveName);
 
-    const archiveBuffer = await downloadToBuffer(assetUrl);
+    resolveArchiveChecksumPlan(release.assets, archiveName, options, `provision_runtime (${archiveName})`);
+    const archiveBuffer = await downloadGitHubAssetBuffer(assetUrl);
     integrity = await verifyArchiveIntegrity(release.assets, archiveName, archiveBuffer, options);
     if (integrity.integrityWarning) {
       console.error(`[supercollider-headless-mcp] WARNING: ${integrity.integrityWarning}`);

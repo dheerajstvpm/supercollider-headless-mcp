@@ -3,6 +3,30 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 
 const MAX_SYMLINK_DEPTH = 32;
 
+function isUncOrDevicePath(targetPath: string): boolean {
+  return /^(\\\\|\/\/)/.test(targetPath);
+}
+
+function getUncShareRoot(targetPath: string): string | null {
+  const normalized = targetPath.replace(/\//g, "\\");
+  const match = normalized.match(/^\\\\([^\\]+)\\([^\\]+)/);
+  if (!match) return null;
+  const server = match[1]!;
+  if (server === "?" || server === ".") return null;
+  return `\\\\${server.toLowerCase()}\\${match[2]!.toLowerCase()}`;
+}
+
+function assertNoUnsafeUncAccess(workspaceRoot: string, candidatePath: string, originalInput: string): void {
+  if (!isUncOrDevicePath(candidatePath)) return;
+  const wsShare = getUncShareRoot(workspaceRoot);
+  const candShare = getUncShareRoot(candidatePath);
+  if (!wsShare || !candShare || wsShare !== candShare) {
+    throw new Error(
+      `Access denied: UNC or device-namespace path '${originalInput}' is outside the workspace root (${workspaceRoot}).`
+    );
+  }
+}
+
 const BLOCKED_CANONICAL_SEGMENTS = new Set([
   ".supercollider-mcp",
   ".ssh",
@@ -59,12 +83,14 @@ export function assertNotSymlink(targetPath: string): void {
  * Resolve the canonical path for a candidate path even if its leaf/parent directories
  * do not exist yet, using lstatSync so dangling symlinks cannot bypass containment.
  */
-function canonicalizeWithMissingTail(targetPath: string, depth: number = 0): string {
+function canonicalizeWithMissingTail(targetPath: string, workspaceRoot: string, depth: number = 0): string {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Access denied: too many levels of symbolic links while resolving '${targetPath}'.`);
   }
 
+  assertNoUnsafeUncAccess(workspaceRoot, targetPath, targetPath);
   const resolved = resolve(targetPath);
+  assertNoUnsafeUncAccess(workspaceRoot, resolved, targetPath);
   let probe = resolved;
   let probeStat = lstatIfExists(probe);
 
@@ -78,6 +104,10 @@ function canonicalizeWithMissingTail(targetPath: string, depth: number = 0): str
   }
 
   if (probeStat.isSymbolicLink()) {
+    const linkTarget = readlinkSync(probe);
+    assertNoUnsafeUncAccess(workspaceRoot, linkTarget, targetPath);
+    const nextTarget = resolve(dirname(probe), linkTarget);
+    assertNoUnsafeUncAccess(workspaceRoot, nextTarget, targetPath);
     try {
       const realTarget = realpathSync(probe);
       const tail = relative(probe, resolved);
@@ -86,9 +116,7 @@ function canonicalizeWithMissingTail(targetPath: string, depth: number = 0): str
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
         throw err;
       }
-      const linkTarget = readlinkSync(probe);
-      const nextTarget = resolve(dirname(probe), linkTarget);
-      const canonicalTarget = canonicalizeWithMissingTail(nextTarget, depth + 1);
+      const canonicalTarget = canonicalizeWithMissingTail(nextTarget, workspaceRoot, depth + 1);
       const tail = relative(probe, resolved);
       return tail ? join(canonicalTarget, tail) : canonicalTarget;
     }
@@ -172,12 +200,16 @@ export function resolveSafeWorkspacePath(
     target += options.ensureExtension;
   }
 
+  assertNoUnsafeUncAccess(workspaceRoot, target, inputPath);
+
   const rawResolved =
     isAbsolute(target) || /^[A-Za-z]:/.test(target)
       ? resolve(target)
       : resolve(workspaceRoot, target);
 
-  const canonical = canonicalizeWithMissingTail(rawResolved);
+  assertNoUnsafeUncAccess(workspaceRoot, rawResolved, inputPath);
+
+  const canonical = canonicalizeWithMissingTail(rawResolved, workspaceRoot);
 
   if (!isWithinRoot(workspaceRoot, canonical)) {
     throw new Error(
