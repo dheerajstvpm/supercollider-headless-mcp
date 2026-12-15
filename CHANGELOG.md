@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-15
+
+### Changed
+- Enhance release-changelog script with Deprecated/Removed sections and fix regex
+
 ## [0.3.5] - 2026-12-15
 
 ### Added
@@ -149,7 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of `supercollider-headless-mcp` with headless SuperCollider runtime provisioning, `setup_engine`, `play_code`, `stop_all`, `list_and_set_audio_device`, `export_wav`, and `get_status`.
 
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.2...v0.3.3
