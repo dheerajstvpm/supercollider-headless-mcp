@@ -87,6 +87,8 @@ describe("pathSecurity", () => {
     assert.throws(() => resolveSafeWorkspacePath("//attacker.example/share/evil.scd"), /UNC or device-namespace/);
     assert.throws(() => resolveSafeWorkspacePath("\\\\?\\C:\\Windows\\win.scd"), /UNC or device-namespace/);
     assert.throws(() => resolveSafeWorkspacePath("\\\\.\\pipe\\evil.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("/\\attacker.example\\share\\evil.scd"), /UNC or device-namespace/);
+    assert.throws(() => resolveSafeWorkspacePath("\\/attacker.example/share/evil.scd"), /UNC or device-namespace/);
     assert.throws(() => resolveSafeWorkspacePath("startup.scd:hidden.scd"), /disallowed ':'/);
     assert.throws(() => resolveSafeWorkspacePath(".git:hidden.scd"), /disallowed ':'/);
     assert.throws(() => resolveSafeWorkspacePath("tracks/bass.scd:stream"), /disallowed ':'/);
@@ -197,6 +199,43 @@ describe("download policy, device CLI validation, and env isolation", () => {
         }),
       /requireChecksum: false.*SUPERCOLLIDER_REQUIRE_CHECKSUM=false/
     );
+
+    const prevRuntimeSha = process.env["SUPERCOLLIDER_EXPECTED_SHA256"];
+    const prevPluginsSha = process.env["SC3_PLUGINS_EXPECTED_SHA256"];
+    try {
+      // Setting SUPERCOLLIDER_EXPECTED_SHA256 must NOT bypass sc3-plugins pre-check
+      process.env["SUPERCOLLIDER_EXPECTED_SHA256"] = "a".repeat(64);
+      delete process.env["SC3_PLUGINS_EXPECTED_SHA256"];
+      await assert.rejects(
+        () =>
+          manageExtensions({
+            action: "install_sc3_plugins",
+            requireChecksum: false,
+            force: false,
+            recompile: false
+          }),
+        /requireChecksum: false.*SUPERCOLLIDER_REQUIRE_CHECKSUM=false/
+      );
+
+      // Setting SC3_PLUGINS_EXPECTED_SHA256 must reject conflicting expectedSha256 before booting session
+      process.env["SC3_PLUGINS_EXPECTED_SHA256"] = "b".repeat(64);
+      await assert.rejects(
+        () =>
+          manageExtensions({
+            action: "install_sc3_plugins",
+            expectedSha256: "c".repeat(64),
+            requireChecksum: true,
+            force: false,
+            recompile: false
+          }),
+        /conflicts with host-pinned SC3_PLUGINS_EXPECTED_SHA256/
+      );
+    } finally {
+      if (prevRuntimeSha === undefined) delete process.env["SUPERCOLLIDER_EXPECTED_SHA256"];
+      else process.env["SUPERCOLLIDER_EXPECTED_SHA256"] = prevRuntimeSha;
+      if (prevPluginsSha === undefined) delete process.env["SC3_PLUGINS_EXPECTED_SHA256"];
+      else process.env["SC3_PLUGINS_EXPECTED_SHA256"] = prevPluginsSha;
+    }
   });
 
   it("enforces checksum policy and audio device CLI validation over MCP RPC", async () => {

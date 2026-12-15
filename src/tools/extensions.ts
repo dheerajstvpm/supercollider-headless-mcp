@@ -85,7 +85,11 @@ async function restartSessionIfNeeded(recompile: boolean) {
 export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SCHEMA>) {
   if (args.action === "install_sc3_plugins") {
     assertChecksumDownloadPolicy(
-      { requireChecksum: args.requireChecksum, expectedSha256: args.expectedSha256 },
+      {
+        requireChecksum: args.requireChecksum,
+        expectedSha256: args.expectedSha256,
+        expectedShaEnvVar: "SC3_PLUGINS_EXPECTED_SHA256"
+      },
       "manage_extensions (install_sc3_plugins)"
     );
   }

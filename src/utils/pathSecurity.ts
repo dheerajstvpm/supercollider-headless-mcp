@@ -4,7 +4,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 const MAX_SYMLINK_DEPTH = 32;
 
 function isUncOrDevicePath(targetPath: string): boolean {
-  return /^(\\\\|\/\/)/.test(targetPath);
+  return /^[\\/]{2}/.test(targetPath);
 }
 
 function getUncShareRoot(targetPath: string): string | null {
