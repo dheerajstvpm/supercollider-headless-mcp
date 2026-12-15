@@ -131,7 +131,7 @@ function resolveScdWithIncludes(
   const lines = entryCode.split(/\r?\n/);
   const bodyLines: string[] = [];
   for (const line of lines) {
-    const match = line.match(/^\s*\/\/\s*@include\s+["']([^"']+)["']\s*;?\s*$/);
+    const match = line.trim().match(/^\/\/\s*@include\s+["']([^"']+)["'](?:\s*;)?$/);
     if (match) {
       loadInclude(match[1]!, dirname(entryFullPath));
     } else {

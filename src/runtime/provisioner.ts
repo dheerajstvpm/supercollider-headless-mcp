@@ -894,8 +894,8 @@ export async function extractZipArchive(
       continue;
     }
 
-    mkdirSync(dirname(targetPath), { recursive: true });
     assertNoSymlinkInRelativePath(resolvedDest, cleanRel);
+    mkdirSync(dirname(targetPath), { recursive: true });
 
     const compressedSlice = zipBuffer.subarray(entry.dataStart, entry.dataStart + entry.compressedSize);
 

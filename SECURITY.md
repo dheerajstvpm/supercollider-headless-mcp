@@ -33,6 +33,13 @@ The MCP server **does** enforce the following non-intrusive safeguards around pr
    - `assertSafeAudioDeviceName` rejects quotes, escapes, control bytes, and shell metacharacters on `setup_engine` / `list_and_set_audio_device` device strings before `ServerOptions` passes them to `-H`.
    - `SCSession` enforces stdout buffer caps, startup/evaluation timeouts with process-tree recovery, unpredictable private temporary fallback directories, and a `300s` cap on realtime server recording to prevent indefinite `evalQueue` starvation.
 
+### 3. Accepted Risks & Internal Invariants (Out of Scope)
+
+To avoid noise in future security reviews, the following are explicitly accepted or out of scope under this server's trust model:
+
+- **Malformed workspace media / local resource exhaustion by an authorized caller:** Workspace `.wav`/audio headers passed to `analyze_audio`, transient peak memory retention during release downloads, and uncancelled 3xx redirect response bodies during GitHub/npm fetches are accepted/non-security hygiene items (authenticated callers already have `sclang` host-user execution).
+- **Preconditions on internal helpers:** Helpers such as `extractZipArchive` and `validateTarVerboseEntries` are only supported via their public entry points (`extractArchive`, `provisionRuntime`, `manage_extensions`), which create fresh isolated staging directories (`mkdtempSync`).
+
 ---
 
 ## Guidance for Users

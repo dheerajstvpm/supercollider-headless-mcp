@@ -1475,4 +1475,88 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       rmSync(tempOut, { recursive: true, force: true });
     }
   });
+
+  it("parses @include lines in linear time without ReDoS backtracking", async () => {
+    const tempWs = mkdtempSync(join(tmpdir(), "sc-mcp-redos-"));
+    const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    try {
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempWs;
+      const adversarialLine = `// @include "a.scd"${" ".repeat(200_000)}x`;
+      writeFileSync(
+        join(tempWs, "redos.scd"),
+        `${adversarialLine}\n// @include "missing-leaf.scd"\nSinOsc.ar(440);`
+      );
+      const startMs = Date.now();
+      await assert.rejects(
+        () => playScdFile({ filePath: "redos.scd", stopPrevious: false }),
+        /Included \.scd file not found/
+      );
+      const elapsedMs = Date.now() - startMs;
+      assert.ok(elapsedMs < 1000, `Expected linear-time @include scan, took ${elapsedMs}ms`);
+    } finally {
+      if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
+      rmSync(tempWs, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects pre-existing symlinks in extractZipArchive before creating parent directories", async (t) => {
+    const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-zipsym-"));
+    try {
+      const outside = join(tempDir, "outside");
+      const dest = join(tempDir, "dest");
+      mkdirSync(outside, { recursive: true });
+      mkdirSync(dest, { recursive: true });
+      try {
+        symlinkSync(outside, join(dest, "sub"), process.platform === "win32" ? "junction" : "dir");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          t.skip("Symlink/junction creation not permitted in this sandbox environment");
+          return;
+        }
+        throw err;
+      }
+
+      const payload = Buffer.from("hi");
+      const compressed = deflateRawSync(payload);
+      const crc = nodeCrc32(payload) >>> 0;
+      const nameBuf = Buffer.from("sub/newdir/file.txt", "utf-8");
+
+      const lfh = Buffer.alloc(30 + nameBuf.length, 0);
+      lfh.writeUInt32LE(0x04034b50, 0);
+      lfh.writeUInt16LE(20, 4);
+      lfh.writeUInt16LE(8, 8);
+      lfh.writeUInt32LE(crc, 14);
+      lfh.writeUInt32LE(compressed.length, 18);
+      lfh.writeUInt32LE(payload.length, 22);
+      lfh.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(lfh, 30);
+
+      const cdStart = lfh.length + compressed.length;
+      const cd = Buffer.alloc(46 + nameBuf.length, 0);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(8, 10);
+      cd.writeUInt32LE(crc, 16);
+      cd.writeUInt32LE(compressed.length, 20);
+      cd.writeUInt32LE(payload.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      nameBuf.copy(cd, 46);
+
+      const eocd = Buffer.alloc(22, 0);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cd.length, 12);
+      eocd.writeUInt32LE(cdStart, 16);
+
+      const zipPath = join(tempDir, "sym.zip");
+      writeFileSync(zipPath, Buffer.concat([lfh, compressed, cd, eocd]));
+      await assert.rejects(() => extractZipArchive(zipPath, dest), /symbolic link/);
+      assert.equal(existsSync(join(outside, "newdir")), false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
