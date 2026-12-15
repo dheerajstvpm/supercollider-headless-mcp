@@ -16,6 +16,21 @@ export function resolveRepoWebUrl(repository) {
 }
 
 /**
+ * Wrap bare `@identifier` tokens outside Markdown inline code spans in backticks
+ * so GitHub Release notes do not treat code directives like `@include` as @mentions.
+ */
+export function escapeReleaseMentions(text) {
+  return text
+    .split(/(`[^`]*`)/g)
+    .map((segment, index) =>
+      index % 2 === 1
+        ? segment
+        : segment.replace(/(^|[\s([{"'])@([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)/g, "$1`@$2`")
+    )
+    .join("");
+}
+
+/**
  * Group commit subject lines into Keep a Changelog markdown sections.
  */
 export function formatCommitsAsChangelog(subjects) {
@@ -36,14 +51,15 @@ export function formatCommitsAsChangelog(subjects) {
 
     const match = subject.match(/^([a-z]+)(?:\(([^)]+)\))?!?:\s*(.+)$/i);
     if (!match) {
-      buckets.Changed.push(subject);
+      buckets.Changed.push(escapeReleaseMentions(subject));
       continue;
     }
 
     const type = match[1].toLowerCase();
     const scope = match[2]?.toLowerCase() ?? "";
     const message = match[3].trim();
-    const formatted = message.charAt(0).toUpperCase() + message.slice(1);
+    const capitalized = message.charAt(0).toUpperCase() + message.slice(1);
+    const formatted = escapeReleaseMentions(capitalized);
 
     if (type === "security" || scope === "security") {
       buckets.Security.push(formatted);
@@ -137,7 +153,9 @@ export function promoteChangelog(content, { version, date, repoUrl, fallbackSubj
   }
 
   const unreleasedBody = lines.slice(unreleasedIdx + 1, endIdx).join("\n").trim();
-  const releaseBody = unreleasedBody || formatCommitsAsChangelog(fallbackSubjects);
+  const releaseBody = unreleasedBody
+    ? escapeReleaseMentions(unreleasedBody)
+    : formatCommitsAsChangelog(fallbackSubjects);
 
   const updatedLines = [
     ...lines.slice(0, unreleasedIdx + 1),

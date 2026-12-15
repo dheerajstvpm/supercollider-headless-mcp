@@ -15,6 +15,8 @@ import { playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
 import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
+// @ts-ignore Plain ESM script outside src/
+import { escapeReleaseMentions, formatCommitsAsChangelog } from "../scripts/release-changelog.mjs";
 
 describe("workspace sample discovery & multi-format paths", () => {
   let tempRoot: string;
@@ -378,5 +380,16 @@ describe("CLI --uninstall & local config cleanup", () => {
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("wraps bare @tokens in backticks in release changelog notes to avoid accidental GitHub @mentions", () => {
+    assert.equal(
+      escapeReleaseMentions("Fix @include ReDoS and `@already` quoted, keep user@example.com"),
+      "Fix `@include` ReDoS and `@already` quoted, keep user@example.com"
+    );
+    const notes = formatCommitsAsChangelog([
+      "security: fix @include ReDoS and update @modelcontextprotocol/sdk"
+    ]);
+    assert.match(notes, /Fix `@include` ReDoS and update `@modelcontextprotocol\/sdk`/);
   });
 });

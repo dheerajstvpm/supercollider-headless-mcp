@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Update zip extraction test to match existing symlink error message
-- Fix @include ReDoS, reorder zip symlink check, and document accepted risks
-- Restrict tar file types, enforce manifest filenames, and fail closed on @include
+- Fix `@include` ReDoS, reorder zip symlink check, and document accepted risks
+- Restrict tar file types, enforce manifest filenames, and fail closed on `@include`
 - Harden tar parsing/pre-checks, shutdown tree kill, and Windows root check
 - Stream zip extraction, enforce releaseTag pin, and bound API/file reads
 - Scope sc3-plugins checksum pre-check, harden UNC regex, and pin CI actions
