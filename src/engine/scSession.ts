@@ -6,47 +6,14 @@ import { join, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { RuntimeInfo, provisionRuntime } from "../runtime/provisioner.js";
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertSafeAudioDeviceName } from "../utils/sclangSecurity.js";
+import { assertSafeAudioDeviceName, buildSafeChildEnv } from "../utils/sclangSecurity.js";
 
 const MAX_STDOUT_BUFFER_CHARS = 1024 * 1024;
 const MAX_EVAL_OUTPUT_LINES = 5000;
 const MAX_LOG_ENTRIES = 500;
 export const MAX_REALTIME_RENDER_SECONDS = 300;
 
-const SAFE_CHILD_ENV_KEYS = [
-  "PATH", "Path",
-  "HOME", "USER", "LOGNAME",
-  "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
-  "TMPDIR", "TMP", "TEMP",
-  "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-  "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
-  "PULSE_SERVER", "PULSE_COOKIE", "PIPEWIRE_RUNTIME_DIR",
-  "JACK_DEFAULT_SERVER", "JACK_NO_AUDIO_RESERVATION", "ALSA_CONFIG_PATH",
-  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
-  "QT_QPA_PLATFORM",
-  "SC_PLUGIN_PATH", "SC_JACK_DEFAULT_INPUTS", "SC_JACK_DEFAULT_OUTPUTS",
-  "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT",
-  "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
-  "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
-  "ProgramData", "ProgramFiles", "ProgramFiles(x86)",
-  "CommonProgramFiles", "CommonProgramFiles(x86)"
-] as const;
-
-/** Build a minimal, secret-free environment for sclang/scsynth child processes. */
-export function buildSafeChildEnv(synthDefDir: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const key of SAFE_CHILD_ENV_KEYS) {
-    const val = process.env[key];
-    if (val !== undefined) {
-      env[key] = val;
-    }
-  }
-  const mcpBaseDir = dirname(synthDefDir);
-  env["SC_SYNTHDEF_DIR"] = synthDefDir;
-  env["XDG_CONFIG_HOME"] = join(mcpBaseDir, "config");
-  env["XDG_DATA_HOME"] = join(mcpBaseDir, "data");
-  return env;
-}
+export { buildSafeChildEnv };
 
 export interface SessionOptions {
   sclangPath: string;

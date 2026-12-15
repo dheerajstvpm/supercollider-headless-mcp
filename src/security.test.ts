@@ -20,12 +20,16 @@ import {
 } from "../dist/utils/pathSecurity.js";
 import {
   assertChecksumDownloadPolicy,
-  assertSafeAudioDeviceName
+  assertSafeAudioDeviceName,
+  resolvePinnedReleaseTag
 } from "../dist/utils/sclangSecurity.js";
 import {
   assertNoEscapingSymlinks,
   downloadGitHubAssetBuffer,
+  extractZipArchive,
+  fetchGitHubApiJson,
   MAX_CHECKSUM_ASSET_BYTES,
+  MAX_GITHUB_API_RESPONSE_BYTES,
   resolveArchiveChecksumPlan,
   validateGitHubAssetUrl,
   parseSha256FromText,
@@ -34,8 +38,10 @@ import {
   validateTarVerboseEntries,
   validateZipEntries
 } from "../dist/runtime/provisioner.js";
-import { createScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
+import { createScdFile, playScdFile, updateScdFile } from "../dist/tools/scdFiles.js";
+import { OBSERVABILITY_SCHEMAS } from "../dist/tools/observability.js";
 import { manageExtensions } from "../dist/tools/extensions.js";
+import { deflateRawSync, crc32 as nodeCrc32 } from "node:zlib";
 import {
   SCSession,
   MAX_REALTIME_RENDER_SECONDS,
@@ -655,8 +661,128 @@ describe("provisioner security", () => {
           ),
         /exceeding size limit/
       );
+
+      globalThis.fetch = async () =>
+        new Response("{}", { status: 200, headers: { "content-length": String(MAX_GITHUB_API_RESPONSE_BYTES + 1) } });
+      await assert.rejects(
+        () => fetchGitHubApiJson("https://api.github.com/repos/supercollider/supercollider/releases/latest"),
+        /exceeding size limit/
+      );
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("streams zip decompression, verifies CRC-32, and aborts spoofed uncompressedSize zip bombs", async () => {
+    const buildDeflatedZip = (opts: {
+      filename: string;
+      payload: Buffer;
+      declaredUncompressedSize?: number;
+    }) => {
+      const compressed = deflateRawSync(opts.payload);
+      const crc = (nodeCrc32(opts.payload) >>> 0);
+      const nameBuf = Buffer.from(opts.filename, "utf-8");
+
+      const dirNameBuf = Buffer.from("SuperCollider/", "utf-8");
+      const dirLfh = Buffer.alloc(30 + dirNameBuf.length, 0);
+      dirLfh.writeUInt32LE(0x04034b50, 0);
+      dirLfh.writeUInt16LE(20, 4);
+      dirLfh.writeUInt16LE(dirNameBuf.length, 26);
+      dirNameBuf.copy(dirLfh, 30);
+
+      const fileLfhOffset = dirLfh.length;
+      const fileLfh = Buffer.alloc(30 + nameBuf.length, 0);
+      fileLfh.writeUInt32LE(0x04034b50, 0);
+      fileLfh.writeUInt16LE(20, 4);
+      fileLfh.writeUInt16LE(8, 8);
+      fileLfh.writeUInt32LE(crc, 14);
+      fileLfh.writeUInt32LE(compressed.length, 18);
+      fileLfh.writeUInt32LE(opts.declaredUncompressedSize ?? opts.payload.length, 22);
+      fileLfh.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(fileLfh, 30);
+
+      const cdStart = fileLfhOffset + fileLfh.length + compressed.length;
+      const dirCd = Buffer.alloc(46 + dirNameBuf.length, 0);
+      dirCd.writeUInt32LE(0x02014b50, 0);
+      dirCd.writeUInt16LE(20, 4);
+      dirCd.writeUInt16LE(20, 6);
+      dirCd.writeUInt16LE(dirNameBuf.length, 28);
+      dirNameBuf.copy(dirCd, 46);
+
+      const fileCd = Buffer.alloc(46 + nameBuf.length, 0);
+      fileCd.writeUInt32LE(0x02014b50, 0);
+      fileCd.writeUInt16LE(20, 4);
+      fileCd.writeUInt16LE(20, 6);
+      fileCd.writeUInt16LE(8, 10);
+      fileCd.writeUInt32LE(crc, 16);
+      fileCd.writeUInt32LE(compressed.length, 20);
+      fileCd.writeUInt32LE(opts.declaredUncompressedSize ?? opts.payload.length, 24);
+      fileCd.writeUInt16LE(nameBuf.length, 28);
+      fileCd.writeUInt32LE(fileLfhOffset, 42);
+      nameBuf.copy(fileCd, 46);
+
+      const cdAll = Buffer.concat([dirCd, fileCd]);
+      const eocd = Buffer.alloc(22, 0);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(2, 8);
+      eocd.writeUInt16LE(2, 10);
+      eocd.writeUInt32LE(cdAll.length, 12);
+      eocd.writeUInt32LE(cdStart, 16);
+
+      return Buffer.concat([dirLfh, fileLfh, compressed, cdAll, eocd]);
+    };
+
+    const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-zipstream-"));
+    try {
+      const validZipPath = join(tempDir, "valid.zip");
+      const validOut = join(tempDir, "out-valid");
+      mkdirSync(validOut, { recursive: true });
+      writeFileSync(
+        validZipPath,
+        buildDeflatedZip({ filename: "SuperCollider/hello.txt", payload: Buffer.from("hello supercollider!") })
+      );
+      await extractZipArchive(validZipPath, validOut, 4096);
+      assert.equal(readFileSync(join(validOut, "SuperCollider", "hello.txt"), "utf-8"), "hello supercollider!");
+
+      const bombZipPath = join(tempDir, "spoofed-bomb.zip");
+      const bombOut = join(tempDir, "out-bomb");
+      mkdirSync(bombOut, { recursive: true });
+      writeFileSync(
+        bombZipPath,
+        buildDeflatedZip({
+          filename: "SuperCollider/bomb.bin",
+          payload: Buffer.alloc(8192, 0x41),
+          declaredUncompressedSize: 10
+        })
+      );
+      await assert.rejects(
+        () => extractZipArchive(bombZipPath, bombOut, 1024),
+        /exceeding uncompressed size limit/
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces host-pinned SUPERCOLLIDER_RELEASE_TAG without overriding", () => {
+    const prevTag = process.env["SUPERCOLLIDER_RELEASE_TAG"];
+    try {
+      process.env["SUPERCOLLIDER_RELEASE_TAG"] = "Version-3.13.0";
+      assert.throws(
+        () => resolvePinnedReleaseTag("Version-3.12.0", "SUPERCOLLIDER_RELEASE_TAG", "setup_engine"),
+        /conflicts with host-pinned SUPERCOLLIDER_RELEASE_TAG/
+      );
+      assert.equal(
+        resolvePinnedReleaseTag("Version-3.13.0", "SUPERCOLLIDER_RELEASE_TAG", "setup_engine"),
+        "Version-3.13.0"
+      );
+      assert.equal(
+        resolvePinnedReleaseTag(undefined, "SUPERCOLLIDER_RELEASE_TAG", "setup_engine"),
+        "Version-3.13.0"
+      );
+    } finally {
+      if (prevTag === undefined) delete process.env["SUPERCOLLIDER_RELEASE_TAG"];
+      else process.env["SUPERCOLLIDER_RELEASE_TAG"] = prevTag;
     }
   });
 
@@ -1000,6 +1126,62 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       numWireBufs: 512
     });
     assert.ok(script.includes(`if (dur > ${MAX_REALTIME_RENDER_SECONDS})`));
+
+    // getVersion / child env builder strips secrets even when called without synthDefDir
+    const prevKey = process.env["OPENAI_API_KEY"];
+    try {
+      process.env["OPENAI_API_KEY"] = "sk-should-not-leak";
+      const minimalEnv = buildSafeChildEnv();
+      assert.equal(minimalEnv["OPENAI_API_KEY"], undefined);
+      assert.equal(minimalEnv["SC_SYNTHDEF_DIR"], undefined);
+    } finally {
+      if (prevKey === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = prevKey;
+    }
+
+    // LOAD_AUDIO_BUFFER_SCHEMA bounds channels array length to 128
+    assert.equal(
+      OBSERVABILITY_SCHEMAS.LOAD_AUDIO_BUFFER_SCHEMA.safeParse({
+        filePath: "sample.wav",
+        channels: Array.from({ length: 128 }, (_, i) => i)
+      }).success,
+      true
+    );
+    assert.equal(
+      OBSERVABILITY_SCHEMAS.LOAD_AUDIO_BUFFER_SCHEMA.safeParse({
+        filePath: "sample.wav",
+        channels: Array.from({ length: 129 }, () => 0)
+      }).success,
+      false
+    );
+
+    // playScdFile rejects oversized .scd files and oversized cumulative @include graphs
+    const tempWorkspace = mkdtempSync(join(tmpdir(), "sc-mcp-scdcap-"));
+    const prevWorkspace = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    try {
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempWorkspace;
+      writeFileSync(join(tempWorkspace, "huge.scd"), "a".repeat(1024 * 1024 + 1));
+      await assert.rejects(
+        () => playScdFile({ filePath: "huge.scd", stopPrevious: false }),
+        /exceeding size limit/
+      );
+
+      writeFileSync(join(tempWorkspace, "inc1.scd"), "b".repeat(800 * 1024));
+      writeFileSync(join(tempWorkspace, "inc2.scd"), "c".repeat(800 * 1024));
+      writeFileSync(join(tempWorkspace, "inc3.scd"), "d".repeat(800 * 1024));
+      writeFileSync(
+        join(tempWorkspace, "main.scd"),
+        `// @include "inc1.scd"\n// @include "inc2.scd"\n// @include "inc3.scd"\nSinOsc.ar(440);`
+      );
+      await assert.rejects(
+        () => playScdFile({ filePath: "main.scd", stopPrevious: false }),
+        /cumulative expanded \.scd size/
+      );
+    } finally {
+      if (prevWorkspace === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWorkspace;
+      rmSync(tempWorkspace, { recursive: true, force: true });
+    }
 
     const tempDir = mkdtempSync(join(tmpdir(), "sc-mcp-rtcap-"));
     try {

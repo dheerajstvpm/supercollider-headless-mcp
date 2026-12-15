@@ -45,7 +45,7 @@ const LIST_AUDIO_FILES_SCHEMA = z.object({
 const LOAD_AUDIO_BUFFER_SCHEMA = z.object({
   filePath: z.string().describe("Workspace path to audio file (.wav, .aiff, .aif, .flac, .ogg)"),
   bufferKey: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/).optional().describe("Key in ~mcpBuffers (defaults to sanitized filename)"),
-  channels: z.array(z.number().int().min(0).max(127)).optional().describe("Optional 0-based channel indices to load via Buffer.readChannel")
+  channels: z.array(z.number().int().min(0).max(127)).max(128).optional().describe("Optional 0-based channel indices to load via Buffer.readChannel")
 });
 
 const LIST_AND_CONFIGURE_MIDI_SCHEMA = z.object({

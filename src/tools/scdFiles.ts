@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { dirname, basename, relative, resolve } from "node:path";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import {
   ensureGlobalSession,
   escapeSclangString,
@@ -11,6 +11,20 @@ import {
 import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 
 const MAX_SCD_CODE_CHARS = 512 * 1024;
+const MAX_SCD_FILE_BYTES = 1024 * 1024;
+const MAX_EXPANDED_SCD_CHARS = 2 * 1024 * 1024;
+
+function readBoundedScdFile(filePath: string, label: string): string {
+  const st = statSync(filePath);
+  if (st.size > MAX_SCD_FILE_BYTES) {
+    throw new Error(`Refusing .scd file '${label}' exceeding size limit (${st.size} > ${MAX_SCD_FILE_BYTES} bytes).`);
+  }
+  const content = readFileSync(filePath, "utf-8");
+  if (content.length > MAX_EXPANDED_SCD_CHARS) {
+    throw new Error(`Refusing .scd file '${label}' exceeding character limit (${content.length} > ${MAX_EXPANDED_SCD_CHARS} chars).`);
+  }
+  return content;
+}
 
 const CREATE_SCD_FILE_SCHEMA = z.object({
   filePath: z.string().describe("Relative to workspace or absolute .scd path"),
@@ -75,8 +89,13 @@ function resolveScdWithIncludes(
   entryCode: string,
   explicitIncludes: string[] = [],
   contextLabel: string = "scd",
-  visited: Set<string> = new Set([entryFullPath])
+  visited: Set<string> = new Set([entryFullPath]),
+  sizeState?: { totalChars: number }
 ): string {
+  const state = sizeState ?? { totalChars: entryCode.length };
+  if (state.totalChars > MAX_EXPANDED_SCD_CHARS) {
+    throw new Error(`Refusing ${contextLabel}: cumulative expanded .scd size exceeds ${MAX_EXPANDED_SCD_CHARS} chars.`);
+  }
   const chunks: string[] = [];
 
   const loadInclude = (rawIncPath: string, baseDir: string): void => {
@@ -97,8 +116,12 @@ function resolveScdWithIncludes(
     }
     assertNotSymlink(safe.fullPath);
     visited.add(safe.fullPath);
-    const incCode = readFileSync(safe.fullPath, "utf-8");
-    chunks.push(resolveScdWithIncludes(safe.fullPath, incCode, [], contextLabel, visited));
+    const incCode = readBoundedScdFile(safe.fullPath, safe.relativePath);
+    state.totalChars += incCode.length;
+    if (state.totalChars > MAX_EXPANDED_SCD_CHARS) {
+      throw new Error(`Refusing ${contextLabel}: cumulative expanded .scd size exceeds ${MAX_EXPANDED_SCD_CHARS} chars.`);
+    }
+    chunks.push(resolveScdWithIncludes(safe.fullPath, incCode, [], contextLabel, visited, state));
   };
 
   for (const inc of explicitIncludes) {
@@ -221,11 +244,14 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
   if (args.updatedCode !== undefined) {
     newCode = formatScdCode(args.updatedCode);
   } else {
-    const originalCode = readFileSync(filePath, "utf-8");
+    const originalCode = readBoundedScdFile(filePath, relPath);
     if (args.searchBlock === undefined || args.replaceBlock === undefined) {
       throw new Error("searchBlock and replaceBlock are required when updatedCode is not provided");
     }
     newCode = applySearchReplace(originalCode, args.searchBlock, args.replaceBlock);
+    if (newCode.length > MAX_EXPANDED_SCD_CHARS) {
+      throw new Error(`Patched .scd content exceeds maximum length (${MAX_EXPANDED_SCD_CHARS} chars).`);
+    }
   }
 
   assertNotSymlink(filePath);
@@ -262,7 +288,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
   }
 
   assertNotSymlink(filePath);
-  const rawCode = readFileSync(filePath, "utf-8");
+  const rawCode = readBoundedScdFile(filePath, relPath);
   const resolvedCode = resolveScdWithIncludes(
     filePath,
     rawCode,
@@ -321,7 +347,7 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
   }
 
   assertNotSymlink(filePath);
-  let scdCode = readFileSync(filePath, "utf-8");
+  let scdCode = readBoundedScdFile(filePath, relPath);
   scdCode = resolveScdWithIncludes(
     filePath,
     scdCode,

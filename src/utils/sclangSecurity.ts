@@ -1,3 +1,5 @@
+import { dirname, join } from "node:path";
+
 /**
  * Runtime integrity guards for SuperCollider MCP provisioning and CLI options.
  *
@@ -7,6 +9,44 @@
  */
 
 const UNSAFE_AUDIO_DEVICE_CHARS = /[\x00-\x1f\x7f"'\\`$%;&|><!*?{}~^]/;
+const TAG_OR_NAME_REGEX = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
+
+const SAFE_CHILD_ENV_KEYS = [
+  "PATH", "Path",
+  "HOME", "USER", "LOGNAME",
+  "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+  "TMPDIR", "TMP", "TEMP",
+  "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+  "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+  "PULSE_SERVER", "PULSE_COOKIE", "PIPEWIRE_RUNTIME_DIR",
+  "JACK_DEFAULT_SERVER", "JACK_NO_AUDIO_RESERVATION", "ALSA_CONFIG_PATH",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+  "QT_QPA_PLATFORM",
+  "SC_PLUGIN_PATH", "SC_JACK_DEFAULT_INPUTS", "SC_JACK_DEFAULT_OUTPUTS",
+  "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT",
+  "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+  "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+  "ProgramData", "ProgramFiles", "ProgramFiles(x86)",
+  "CommonProgramFiles", "CommonProgramFiles(x86)"
+] as const;
+
+/** Build a minimal, secret-free environment for sclang/scsynth child processes. */
+export function buildSafeChildEnv(synthDefDir?: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_CHILD_ENV_KEYS) {
+    const val = process.env[key];
+    if (val !== undefined) {
+      env[key] = val;
+    }
+  }
+  if (synthDefDir) {
+    const mcpBaseDir = dirname(synthDefDir);
+    env["SC_SYNTHDEF_DIR"] = synthDefDir;
+    env["XDG_CONFIG_HOME"] = join(mcpBaseDir, "config");
+    env["XDG_DATA_HOME"] = join(mcpBaseDir, "data");
+  }
+  return env;
+}
 
 /**
  * Validate an audio device name or index passed to ServerOptions (-H) before
@@ -53,6 +93,28 @@ export function resolvePinnedExpectedSha256(
     );
   }
   return envSha || argSha || undefined;
+}
+
+export function resolvePinnedReleaseTag(
+  releaseTag: string | undefined,
+  envVarName: string = "SUPERCOLLIDER_RELEASE_TAG",
+  contextLabel: string = "provision_runtime"
+): string | undefined {
+  const envTag = envVarName ? process.env[envVarName]?.trim() : undefined;
+  const argTag = releaseTag?.trim();
+
+  if (envTag && !TAG_OR_NAME_REGEX.test(envTag)) {
+    throw new Error(`Invalid ${envVarName} release tag '${envTag}'.`);
+  }
+  if (argTag && !TAG_OR_NAME_REGEX.test(argTag)) {
+    throw new Error(`Invalid release tag '${argTag}'.`);
+  }
+  if (envTag && argTag && envTag !== argTag) {
+    throw new Error(
+      `Security policy blocked ${contextLabel}: releaseTag argument '${argTag}' conflicts with host-pinned ${envVarName}.`
+    );
+  }
+  return envTag || argTag || undefined;
 }
 
 export function assertChecksumDownloadPolicy(

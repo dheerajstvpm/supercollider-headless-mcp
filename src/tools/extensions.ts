@@ -20,7 +20,7 @@ import {
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
 import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
-import { assertChecksumDownloadPolicy } from "../utils/sclangSecurity.js";
+import { assertChecksumDownloadPolicy, resolvePinnedReleaseTag } from "../utils/sclangSecurity.js";
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
 const SC3_PLUGINS_REPO_PREFIX = "/supercollider/sc3-plugins/";
@@ -92,6 +92,7 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
       },
       "manage_extensions (install_sc3_plugins)"
     );
+    resolvePinnedReleaseTag(args.releaseTag, "SC3_PLUGINS_RELEASE_TAG", "manage_extensions (install_sc3_plugins)");
   }
 
   const session = await ensureGlobalSession();
@@ -227,8 +228,13 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
   let releaseTag: string;
 
   try {
-    const apiUrl = args.releaseTag
-      ? `${SC3_PLUGINS_RELEASES_API}/tags/${encodeURIComponent(args.releaseTag)}`
+    const pinnedTag = resolvePinnedReleaseTag(
+      args.releaseTag,
+      "SC3_PLUGINS_RELEASE_TAG",
+      "manage_extensions (install_sc3_plugins)"
+    );
+    const apiUrl = pinnedTag
+      ? `${SC3_PLUGINS_RELEASES_API}/tags/${encodeURIComponent(pinnedTag)}`
       : `${SC3_PLUGINS_RELEASES_API}/latest`;
     const release = await fetchGitHubApiJson<{
       tag_name: string;

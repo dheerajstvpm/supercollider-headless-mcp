@@ -1,11 +1,19 @@
 #!/usr/bin/env node
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, posix, relative, isAbsolute } from "node:path";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, cpSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, chmodSync, createWriteStream, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { platform, arch } from "node:process";
-import { assertChecksumDownloadPolicy, resolvePinnedExpectedSha256 } from "../utils/sclangSecurity.js";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createInflateRaw } from "node:zlib";
+import {
+  assertChecksumDownloadPolicy,
+  buildSafeChildEnv,
+  resolvePinnedExpectedSha256,
+  resolvePinnedReleaseTag
+} from "../utils/sclangSecurity.js";
 
 function getPlatform(): string {
   return platform;
@@ -46,6 +54,7 @@ const MAX_REDIRECT_HOPS = 5;
 const MAX_SYMLINK_CHAIN_DEPTH = 32;
 export const MAX_ARCHIVE_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 export const MAX_CHECKSUM_ASSET_BYTES = 1024 * 1024;
+export const MAX_GITHUB_API_RESPONSE_BYTES = 5 * 1024 * 1024;
 export const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
 
 export function getPlatformInfo(): { platform: string; ext: string; extractor: string } {
@@ -228,18 +237,16 @@ export async function fetchGitHubApiJson<T>(apiUrl: string, timeoutMs: number = 
       continue;
     }
     if (!response.ok) throw new Error(`GitHub API error: ${response.status}`);
-    return await response.json() as T;
+    const body = await readResponseBufferWithLimit(response, MAX_GITHUB_API_RESPONSE_BYTES, "GitHub API response");
+    return JSON.parse(body.toString("utf-8")) as T;
   }
   throw new Error(`Too many redirects while fetching ${apiUrl}`);
 }
 
 async function fetchRelease(releaseTag?: string): Promise<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }> {
-  const tag = releaseTag?.trim() || process.env["SUPERCOLLIDER_RELEASE_TAG"]?.trim();
+  const tag = resolvePinnedReleaseTag(releaseTag, "SUPERCOLLIDER_RELEASE_TAG", "provision_runtime");
   let apiUrl = `${GITHUB_RELEASES_BASE}/latest`;
   if (tag) {
-    if (!TAG_OR_NAME_REGEX.test(tag)) {
-      throw new Error(`Invalid SuperCollider release tag '${tag}'.`);
-    }
     apiUrl = `${GITHUB_RELEASES_BASE}/tags/${encodeURIComponent(tag)}`;
   }
   return await fetchGitHubApiJson<{ tag_name: string; assets: Array<{ name: string; browser_download_url: string }> }>(apiUrl);
@@ -536,30 +543,6 @@ export function validateTarVerboseEntries(verboseOutput: string): void {
 }
 
 async function extractArchiveDirect(archivePath: string, destDir: string, plt: string): Promise<void> {
-  if (/\.zip$/i.test(archivePath)) {
-    if (plt === "windows") {
-      const escapedArchive = archivePath.replace(/'/g, "''");
-      const escapedDest = destDir.replace(/'/g, "''");
-      execFileSync(
-        "powershell",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `Expand-Archive -LiteralPath '${escapedArchive}' -DestinationPath '${escapedDest}' -Force`
-        ],
-        { stdio: "pipe" }
-      );
-      return;
-    }
-    if (plt === "macos") {
-      execFileSync("ditto", ["-xk", archivePath, destDir], { stdio: "pipe" });
-      return;
-    }
-    execFileSync("unzip", ["-q", "-o", archivePath, "-d", destDir], { stdio: "pipe" });
-    return;
-  }
-
   switch (plt) {
     case "macos": {
       const mountPoint = mkdtempSync(join(tmpdir(), "supercollider-dmg-"));
@@ -598,7 +581,41 @@ async function extractArchiveDirect(archivePath: string, destDir: string, plt: s
   }
 }
 
-export function validateZipEntries(zipBuffer: Buffer): void {
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : (c >>> 1) >>> 0;
+    }
+    table[i] = c;
+  }
+  return table;
+})();
+
+function crc32Update(buf: Uint8Array, previousCrc: number = 0): number {
+  let crc = (previousCrc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < buf.length; i++) {
+    crc = (CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8)) >>> 0;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+interface ValidatedZipEntry {
+  entryName: string;
+  hostOs: number;
+  compressionMethod: number;
+  crc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  externalAttrs: number;
+  dataStart: number;
+}
+
+function parseValidatedZipEntries(
+  zipBuffer: Buffer,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES
+): ValidatedZipEntry[] {
   if (zipBuffer.length < 22) {
     throw new Error("Refusing invalid or truncated zip archive.");
   }
@@ -636,6 +653,7 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     throw new Error("Refusing malformed zip archive with out-of-bounds Central Directory.");
   }
 
+  const entries: ValidatedZipEntry[] = [];
   let totalUncompressedBytes = 0;
   let pos = cdOffset;
   for (let idx = 0; idx < totalEntries; idx++) {
@@ -647,6 +665,10 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error("Refusing malformed zip Central Directory signature.");
     }
 
+    const hostOs = zipBuffer.readUInt8(pos + 5);
+    const flags = zipBuffer.readUInt16LE(pos + 8);
+    const compressionMethod = zipBuffer.readUInt16LE(pos + 10);
+    const crc32 = zipBuffer.readUInt32LE(pos + 16);
     const compressedSize = zipBuffer.readUInt32LE(pos + 20);
     const uncompressedSize = zipBuffer.readUInt32LE(pos + 24);
     const fileNameLen = zipBuffer.readUInt16LE(pos + 28);
@@ -663,9 +685,17 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error("Refusing unsupported Zip64 Central Directory entry during pre-extraction validation.");
     }
 
+    if ((flags & 0x0001) !== 0) {
+      throw new Error("Refusing unsupported encrypted zip archive entry.");
+    }
+
+    if (compressionMethod !== 0 && compressionMethod !== 8) {
+      throw new Error(`Refusing unsupported zip compression method (${compressionMethod}).`);
+    }
+
     totalUncompressedBytes += uncompressedSize;
-    if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
-      throw new Error(`Refusing zip archive exceeding uncompressed size limit (${MAX_ZIP_UNCOMPRESSED_BYTES} bytes).`);
+    if (totalUncompressedBytes > maxUncompressedBytes) {
+      throw new Error(`Refusing zip archive exceeding uncompressed size limit (${maxUncompressedBytes} bytes).`);
     }
 
     const nameStart = pos + 46;
@@ -686,11 +716,17 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     }
 
     const entryName = zipBuffer.subarray(nameStart, nameStart + fileNameLen).toString("utf-8");
+    if (!entryName) {
+      throw new Error("Refusing zip archive entry with empty filename.");
+    }
     if (entryName.includes("\0")) {
       throw new Error("Refusing zip archive entry containing null byte.");
     }
     if (entryName.startsWith("/") || entryName.startsWith("\\") || /^[A-Za-z]:/.test(entryName)) {
       throw new Error(`Refusing zip archive entry with absolute path: ${entryName}`);
+    }
+    if (entryName.includes(":")) {
+      throw new Error(`Refusing zip archive entry containing disallowed colon: ${entryName}`);
     }
     if (entryName.split(/[\\/]/).includes("..")) {
       throw new Error(`Refusing zip archive entry with path traversal: ${entryName}`);
@@ -705,9 +741,22 @@ export function validateZipEntries(zipBuffer: Buffer): void {
     if (zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
       throw new Error(`Refusing malformed zip Local File Header signature for entry: ${entryName}`);
     }
+    const lfhFlags = zipBuffer.readUInt16LE(localHeaderOffset + 6);
+    if ((lfhFlags & 0x0001) !== 0) {
+      throw new Error(`Refusing encrypted zip Local File Header entry: ${entryName}`);
+    }
+    const lfhMethod = zipBuffer.readUInt16LE(localHeaderOffset + 8);
+    if (lfhMethod !== compressionMethod) {
+      throw new Error(`Refusing zip archive with mismatched compression method for entry: ${entryName}`);
+    }
     const lfhNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26);
-    if (localHeaderOffset + 30 + lfhNameLen > cdOffset) {
+    const lfhExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (localHeaderOffset + 30 + lfhNameLen > cdOffset || dataStart > cdOffset) {
       throw new Error(`Refusing truncated zip Local File Header for entry: ${entryName}`);
+    }
+    if (dataStart + compressedSize > cdOffset) {
+      throw new Error(`Refusing zip archive with out-of-bounds compressed payload for entry: ${entryName}`);
     }
     const lfhName = zipBuffer
       .subarray(localHeaderOffset + 30, localHeaderOffset + 30 + lfhNameLen)
@@ -716,11 +765,140 @@ export function validateZipEntries(zipBuffer: Buffer): void {
       throw new Error(`Refusing zip archive with Local File Header mismatch: '${lfhName}' vs '${entryName}'.`);
     }
 
+    entries.push({
+      entryName,
+      hostOs,
+      compressionMethod,
+      crc32,
+      compressedSize,
+      uncompressedSize,
+      externalAttrs,
+      dataStart
+    });
+
     pos = nextPos;
   }
 
   if (pos !== cdOffset + cdSize) {
     throw new Error("Refusing malformed zip archive with trailing Central Directory bytes.");
+  }
+
+  return entries;
+}
+
+export function validateZipEntries(zipBuffer: Buffer): void {
+  parseValidatedZipEntries(zipBuffer, MAX_ZIP_UNCOMPRESSED_BYTES);
+}
+
+function assertNoSymlinkInRelativePath(resolvedDest: string, relUnixPath: string): void {
+  const segments = relUnixPath.split("/").filter(Boolean);
+  let current = resolvedDest;
+  for (const seg of segments) {
+    current = join(current, seg);
+    const st = lstatIfExists(current);
+    if (st?.isSymbolicLink()) {
+      throw new Error(`Refusing zip extraction across existing symlink: ${relUnixPath}`);
+    }
+  }
+}
+
+export async function extractZipArchive(
+  archivePath: string,
+  destDir: string,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES
+): Promise<void> {
+  const zipBuffer = readFileSync(archivePath);
+  const entries = parseValidatedZipEntries(zipBuffer, maxUncompressedBytes);
+  const resolvedDest = resolve(destDir);
+  let totalDecompressedBytes = 0;
+
+  for (const entry of entries) {
+    const normalizedRel = entry.entryName.replace(/\\/g, "/");
+    const isDirectory = normalizedRel.endsWith("/");
+    const cleanRel = normalizedRel.replace(/\/+$/, "");
+
+    if (!cleanRel || cleanRel === ".") {
+      if (isDirectory) continue;
+      throw new Error(`Refusing invalid zip entry path: ${entry.entryName}`);
+    }
+
+    const targetPath = resolve(resolvedDest, cleanRel);
+    if (!isWithinDir(resolvedDest, targetPath) || targetPath === resolvedDest) {
+      throw new Error(`Refusing zip entry escaping destination directory: ${entry.entryName}`);
+    }
+
+    if (isDirectory) {
+      if (entry.compressedSize !== 0 || entry.uncompressedSize !== 0) {
+        throw new Error(`Refusing directory zip entry with non-zero payload: ${entry.entryName}`);
+      }
+      assertNoSymlinkInRelativePath(resolvedDest, cleanRel);
+      mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    mkdirSync(dirname(targetPath), { recursive: true });
+    assertNoSymlinkInRelativePath(resolvedDest, cleanRel);
+
+    const compressedSlice = zipBuffer.subarray(entry.dataStart, entry.dataStart + entry.compressedSize);
+
+    if (entry.compressionMethod === 0) {
+      if (entry.compressedSize !== entry.uncompressedSize) {
+        throw new Error(`Refusing zip entry with mismatched stored size: ${entry.entryName}`);
+      }
+      totalDecompressedBytes += compressedSlice.length;
+      if (totalDecompressedBytes > maxUncompressedBytes) {
+        throw new Error(`Refusing extracted zip exceeding uncompressed size limit (> ${maxUncompressedBytes} bytes).`);
+      }
+      if (crc32Update(compressedSlice) !== entry.crc32) {
+        throw new Error(`Refusing zip entry with CRC-32 mismatch: ${entry.entryName}`);
+      }
+      writeFileSync(targetPath, compressedSlice);
+    } else {
+      let entryActualBytes = 0;
+      let runningCrc = 0;
+
+      const chunkedInput = Readable.from(
+        (async function* () {
+          const chunkSize = 64 * 1024;
+          for (let offset = 0; offset < compressedSlice.length; offset += chunkSize) {
+            yield compressedSlice.subarray(offset, Math.min(offset + chunkSize, compressedSlice.length));
+          }
+        })()
+      );
+
+      const byteLimiter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          entryActualBytes += chunk.length;
+          totalDecompressedBytes += chunk.length;
+          if (totalDecompressedBytes > maxUncompressedBytes) {
+            callback(
+              new Error(`Refusing extracted zip exceeding uncompressed size limit (> ${maxUncompressedBytes} bytes).`)
+            );
+            return;
+          }
+          runningCrc = crc32Update(chunk, runningCrc);
+          callback(null, chunk);
+        }
+      });
+
+      await pipeline(chunkedInput, createInflateRaw(), byteLimiter, createWriteStream(targetPath, { flags: "w" }));
+
+      if (entryActualBytes !== entry.uncompressedSize) {
+        throw new Error(
+          `Refusing zip entry with decompressed size mismatch for ${entry.entryName}: expected ${entry.uncompressedSize}, got ${entryActualBytes}.`
+        );
+      }
+      if (runningCrc !== entry.crc32) {
+        throw new Error(`Refusing zip entry with CRC-32 mismatch: ${entry.entryName}`);
+      }
+    }
+
+    if (process.platform !== "win32" && (entry.hostOs === 3 || entry.hostOs === 19)) {
+      const unixMode = (entry.externalAttrs >>> 16) & 0o777;
+      if ((unixMode & 0o111) !== 0) {
+        chmodSync(targetPath, (unixMode & 0o755) | 0o600);
+      }
+    }
   }
 }
 
@@ -748,12 +926,13 @@ export function assertDirectorySizeWithinLimit(
 }
 
 export async function extractArchive(archivePath: string, destDir: string, plt: string): Promise<void> {
-  if (/\.zip$/i.test(archivePath)) {
-    validateZipEntries(readFileSync(archivePath));
-  }
   const stagingDir = mkdtempSync(join(dirname(destDir), ".sc-extract-"));
   try {
-    await extractArchiveDirect(archivePath, stagingDir, plt);
+    if (/\.zip$/i.test(archivePath)) {
+      await extractZipArchive(archivePath, stagingDir, MAX_ZIP_UNCOMPRESSED_BYTES);
+    } else {
+      await extractArchiveDirect(archivePath, stagingDir, plt);
+    }
     assertNoEscapingSymlinks(stagingDir);
     assertDirectorySizeWithinLimit(stagingDir, MAX_ZIP_UNCOMPRESSED_BYTES);
     for (const entry of readdirSync(stagingDir)) {
@@ -875,7 +1054,8 @@ function getVersion(sclangPath: string): string {
     const output = execFileSync(sclangPath, ["-v"], {
       encoding: "utf-8",
       timeout: 5000,
-      stdio: ["ignore", "pipe", "ignore"]
+      stdio: ["ignore", "pipe", "ignore"],
+      env: buildSafeChildEnv()
     });
     return output.trim();
   } catch {
@@ -992,6 +1172,7 @@ export async function provisionRuntime(force = false, options: ProvisionOptions 
   if (system && !force) return system;
 
   assertChecksumDownloadPolicy(options, "provision_runtime");
+  resolvePinnedReleaseTag(options.releaseTag, "SUPERCOLLIDER_RELEASE_TAG", "provision_runtime");
 
   mkdirSync(RUNTIME_BASE, { recursive: true });
   const stageDir = mkdtempSync(join(RUNTIME_BASE, ".sc-stage-"));
