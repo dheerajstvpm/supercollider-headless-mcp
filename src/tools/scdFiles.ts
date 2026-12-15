@@ -99,14 +99,14 @@ function resolveScdWithIncludes(
   const chunks: string[] = [];
 
   const loadInclude = (rawIncPath: string, baseDir: string): void => {
-    const candidate = rawIncPath.startsWith("/") || /^[A-Za-z]:/.test(rawIncPath)
-      ? rawIncPath
-      : resolve(baseDir, rawIncPath);
-    let safe;
-    try {
-      safe = resolveSafeWorkspacePath(candidate, { ensureExtension: ".scd" });
-    } catch {
-      safe = resolveSafeWorkspacePath(rawIncPath, { ensureExtension: ".scd" });
+    const isExplicitRooted = rawIncPath.startsWith("/") || /^[A-Za-z]:/.test(rawIncPath);
+    const candidate = isExplicitRooted ? rawIncPath : resolve(baseDir, rawIncPath);
+    let safe = resolveSafeWorkspacePath(candidate, { ensureExtension: ".scd" });
+    if (!existsSync(safe.fullPath) && !isExplicitRooted) {
+      const rootSafe = resolveSafeWorkspacePath(rawIncPath, { ensureExtension: ".scd" });
+      if (existsSync(rootSafe.fullPath)) {
+        safe = rootSafe;
+      }
     }
     if (visited.has(safe.fullPath)) {
       return;

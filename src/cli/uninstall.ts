@@ -132,7 +132,15 @@ export function uninstallManagedData(options: UninstallOptions = {}): UninstallR
     warnings: []
   };
 
-  if (existsSync(managedDir)) {
+  let managedStat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    managedStat = lstatSync(managedDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (managedStat) {
     rmSync(managedDir, { recursive: true, force: true });
     report.removedManagedDir = true;
   }

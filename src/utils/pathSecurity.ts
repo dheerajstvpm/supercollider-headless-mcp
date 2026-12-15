@@ -44,6 +44,8 @@ const BLOCKED_BASENAMES = new Set([
   "startup.sc"
 ]);
 
+const RESERVED_WINDOWS_DEVICE_NAME_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
+
 /**
  * Determine the active workspace root directory.
  * Defaults to process.cwd(), overridable via SUPERCOLLIDER_MCP_WORKSPACE.
@@ -136,8 +138,9 @@ function isWithinRoot(root: string, candidate: string): boolean {
 }
 
 function hasBlockedSegmentOrTarget(candidate: string, relativePath: string): boolean {
-  const base = basename(candidate).toLowerCase();
-  if (BLOCKED_BASENAMES.has(base)) {
+  const baseName = basename(candidate);
+  const base = baseName.toLowerCase();
+  if (BLOCKED_BASENAMES.has(base) || RESERVED_WINDOWS_DEVICE_NAME_REGEX.test(baseName)) {
     return true;
   }
 

@@ -369,7 +369,11 @@ export function resolveArchiveChecksumPlan(
   return { checksumAsset, requireChecksum };
 }
 
-export function parseSha256FromText(text: string, archiveName: string): string | null {
+export function parseSha256FromText(
+  text: string,
+  archiveName: string,
+  allowBareHash: boolean = true
+): string | null {
   const lowerArchive = archiveName.toLowerCase();
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   for (const line of lines) {
@@ -377,7 +381,13 @@ export function parseSha256FromText(text: string, archiveName: string): string |
     if (!match) continue;
     const hex = match[1]!.toLowerCase();
     const fileRef = match[2]?.trim();
-    if (!fileRef || posix.basename(fileRef).toLowerCase() === lowerArchive) {
+    if (!fileRef) {
+      if (allowBareHash) {
+        return hex;
+      }
+      continue;
+    }
+    if (posix.basename(fileRef.replace(/\\/g, "/")).toLowerCase() === lowerArchive) {
       return hex;
     }
   }
@@ -424,7 +434,8 @@ export async function verifyArchiveIntegrity(
     `checksum asset ${plan.checksumAsset.name}`
   );
   const text = checksumBytes.toString("utf-8");
-  const expectedHex = parseSha256FromText(text, archiveName);
+  const allowBareHash = plan.checksumAsset.name.toLowerCase() === `${archiveName.toLowerCase()}.sha256`;
+  const expectedHex = parseSha256FromText(text, archiveName, allowBareHash);
   if (!expectedHex) {
     throw new Error(`Checksum asset ${plan.checksumAsset.name} did not contain a valid SHA-256 entry for ${archiveName}`);
   }
@@ -439,6 +450,9 @@ export async function verifyArchiveIntegrity(
 export function validateTarEntries(listingOutput: string): void {
   const entries = listingOutput.split(/\r?\n/).map(e => e.trim()).filter(Boolean);
   for (const entry of entries) {
+    if (/[\x00-\x1f\x7f]/.test(entry)) {
+      throw new Error(`Refusing tar archive entry with control characters: ${entry}`);
+    }
     if (entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) {
       throw new Error(`Refusing tar archive entry with absolute path: ${entry}`);
     }
@@ -450,7 +464,7 @@ export function validateTarEntries(listingOutput: string): void {
 }
 
 const TAR_VERBOSE_LEFT_REGEX =
-  /^([dlcbps-][rwxsStT-]{9}[+@.]?)\s+(\d+\/\d+)\s+(\d+)\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)\s+(.+)$/;
+  /^([-dl][rwxsStT-]{9}[+@.]?)\s+(\d+\/\d+)\s+(\d+)\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)\s+(.+)$/;
 
 function parseTarVerboseLeft(left: string): { sizeBytes: number; entryPath: string } {
   const match = TAR_VERBOSE_LEFT_REGEX.exec(left.trim());
@@ -611,9 +625,13 @@ async function extractArchiveDirect(
       break;
     }
     case "linux": {
-      const listing = execFileSync("tar", ["-tf", archivePath], { encoding: "utf-8" });
+      const listing = execFileSync("tar", ["-tf", archivePath, "--quoting-style=literal"], { encoding: "utf-8" });
       validateTarEntries(listing);
-      const verboseListing = execFileSync("tar", ["-tvf", archivePath, "--numeric-owner"], { encoding: "utf-8" });
+      const verboseListing = execFileSync(
+        "tar",
+        ["-tvf", archivePath, "--numeric-owner", "--quoting-style=literal"],
+        { encoding: "utf-8" }
+      );
       validateTarVerboseEntries(verboseListing, maxUncompressedBytes);
       execFileSync("tar", ["-xf", archivePath, "-C", destDir, "--no-same-owner"], { stdio: "ignore" });
       break;

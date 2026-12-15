@@ -100,6 +100,11 @@ describe("pathSecurity", () => {
     assert.throws(() => resolveSafeWorkspacePath("startup.scd:hidden.scd"), /disallowed ':'/);
     assert.throws(() => resolveSafeWorkspacePath(".git:hidden.scd"), /disallowed ':'/);
     assert.throws(() => resolveSafeWorkspacePath("tracks/bass.scd:stream"), /disallowed ':'/);
+    // INFO-1: reserved Windows DOS device names
+    assert.throws(() => resolveSafeWorkspacePath("CON.scd"), /restricted/);
+    assert.throws(() => resolveSafeWorkspacePath("nul.scd"), /restricted/);
+    assert.throws(() => resolveSafeWorkspacePath("subdir/COM1.wav"), /restricted/);
+    assert.throws(() => resolveSafeWorkspacePath("LPT9", { ensureExtension: ".scd" }), /restricted/);
   });
 
   it("blocks dangling directory junction/symlink escape", (t) => {
@@ -362,9 +367,18 @@ describe("provisioner security", () => {
     assert.doesNotThrow(() => validateTarEntries("SuperCollider/\nSuperCollider/bin/sclang\n"));
     assert.throws(() => validateTarEntries("/etc/passwd\n"), /absolute path/);
     assert.throws(() => validateTarEntries("SuperCollider/../../etc/passwd\n"), /path traversal/);
+    assert.throws(() => validateTarEntries("SuperCollider/evil\x07.scd\n"), /control characters/);
 
     assert.doesNotThrow(() =>
       validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/lib/libfoo.so -> libfoo.so.1\n")
+    );
+    assert.throws(
+      () => validateTarVerboseEntries("prw-r--r-- 0/0 0 2024-01-01 00:00 SuperCollider/pipe\n"),
+      /malformed or unsupported tar entry/
+    );
+    assert.throws(
+      () => validateTarVerboseEntries("crw-rw-rw- 0/0 0 2024-01-01 00:00 SuperCollider/null\n"),
+      /malformed or unsupported tar entry/
     );
     assert.throws(
       () => validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 SuperCollider/evil -> /etc/passwd\n"),
@@ -852,6 +866,9 @@ describe("provisioner security", () => {
     const expectedHex = createHash("sha256").update(payload).digest("hex");
 
     assert.equal(parseSha256FromText(`${expectedHex}  SuperCollider.zip\n`, "SuperCollider.zip"), expectedHex);
+    assert.equal(parseSha256FromText(`${expectedHex}  dir\\SuperCollider.zip\n`, "SuperCollider.zip", false), expectedHex);
+    assert.equal(parseSha256FromText(`${expectedHex}\n`, "SuperCollider.zip", true), expectedHex);
+    assert.equal(parseSha256FromText(`${expectedHex}\n`, "SuperCollider.zip", false), null);
 
     const ok = await verifyArchiveIntegrity([], "SuperCollider.zip", payload, { expectedSha256: expectedHex });
     assert.equal(ok.checksumVerified, true);
@@ -910,6 +927,31 @@ describe("provisioner security", () => {
         { allowedRepoPrefix: "/supercollider/sc3-plugins/" }
       );
       assert.equal(sc3Verified.checksumVerified, true);
+
+      globalThis.fetch = async () => new Response(`${expectedHex}\n`, { status: 200 });
+      await assert.rejects(
+        () =>
+          verifyArchiveIntegrity(
+            [{
+              name: "SHA256SUMS",
+              browser_download_url: "https://github.com/supercollider/supercollider/releases/download/v1/SHA256SUMS"
+            }],
+            "SuperCollider.zip",
+            payload
+          ),
+        /did not contain a valid SHA-256 entry/
+      );
+
+      globalThis.fetch = async () => new Response(`0${"f".repeat(63)}  other.zip\n${expectedHex}  ./SuperCollider.zip\n`, { status: 200 });
+      const manifestVerified = await verifyArchiveIntegrity(
+        [{
+          name: "SHA256SUMS.txt",
+          browser_download_url: "https://github.com/supercollider/supercollider/releases/download/v1/SHA256SUMS.txt"
+        }],
+        "SuperCollider.zip",
+        payload
+      );
+      assert.equal(manifestVerified.checksumVerified, true);
 
       globalThis.fetch = async () => new Response("Not Found", { status: 404 });
       await assert.rejects(
@@ -1376,6 +1418,61 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       assert.deepEqual(cleanSignals, []);
     } finally {
       rmSync(scDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to workspace root for missing valid @include paths", async () => {
+    const tempWs = mkdtempSync(join(tmpdir(), "sc-mcp-incfallback-"));
+    const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    try {
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempWs;
+      mkdirSync(join(tempWs, "songs"), { recursive: true });
+      mkdirSync(join(tempWs, "shared"), { recursive: true });
+      writeFileSync(join(tempWs, "shared", "helper.scd"), `// @include "missing-leaf.scd"\nSinOsc.ar(220);`);
+      writeFileSync(join(tempWs, "songs", "track.scd"), `// @include "shared/helper.scd"\nSinOsc.ar(440);`);
+
+      await assert.rejects(
+        () => playScdFile({ filePath: "songs/track.scd", stopPrevious: false }),
+        /Included \.scd file not found: .*missing-leaf\.scd/
+      );
+    } finally {
+      if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
+      rmSync(tempWs, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when relative @include encounters an escaping symlink despite root fallback existing", async (t) => {
+    const tempWs = mkdtempSync(join(tmpdir(), "sc-mcp-incsym-"));
+    const tempOut = mkdtempSync(join(tmpdir(), "sc-mcp-incout-"));
+    const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    try {
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempWs;
+      mkdirSync(join(tempWs, "songs"), { recursive: true });
+      mkdirSync(join(tempWs, "shared"), { recursive: true });
+      writeFileSync(join(tempWs, "shared", "helper.scd"), `SinOsc.ar(220);`);
+      writeFileSync(join(tempWs, "songs", "track.scd"), `// @include "shared/helper.scd"\nSinOsc.ar(440);`);
+
+      const linkPath = join(tempWs, "songs", "shared");
+      try {
+        symlinkSync(tempOut, linkPath, process.platform === "win32" ? "junction" : "dir");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          t.skip("Symlink/junction creation not permitted in this sandbox environment");
+          return;
+        }
+        throw err;
+      }
+
+      await assert.rejects(
+        () => playScdFile({ filePath: "songs/track.scd", stopPrevious: false }),
+        /Access denied/
+      );
+    } finally {
+      if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
+      rmSync(tempWs, { recursive: true, force: true });
+      rmSync(tempOut, { recursive: true, force: true });
     }
   });
 });

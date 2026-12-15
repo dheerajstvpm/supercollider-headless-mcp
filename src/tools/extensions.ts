@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import {
   ensureGlobalSession,
@@ -20,7 +20,7 @@ import {
   validateGitHubAssetUrl,
   verifyArchiveIntegrity
 } from "../runtime/provisioner.js";
-import { resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
+import { assertNotSymlink, resolveSafeWorkspacePath } from "../utils/pathSecurity.js";
 import { assertChecksumDownloadPolicy, resolvePinnedReleaseTag } from "../utils/sclangSecurity.js";
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
@@ -132,6 +132,20 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
     let targetDir: string;
     if (args.path === sc3Managed) {
       targetDir = sc3Managed;
+      let sc3Stat: ReturnType<typeof lstatSync> | null = null;
+      try {
+        sc3Stat = lstatSync(targetDir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+      if (sc3Stat) {
+        assertNotSymlink(targetDir);
+        if (!statSync(targetDir).isDirectory()) {
+          throw new Error(`Extension path is not a directory: ${targetDir}`);
+        }
+      }
     } else {
       targetDir = resolveSafeWorkspacePath(args.path, { allowRoot: true }).fullPath;
     }
