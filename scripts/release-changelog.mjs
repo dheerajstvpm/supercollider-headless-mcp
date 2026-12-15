@@ -22,6 +22,8 @@ export function formatCommitsAsChangelog(subjects) {
   const buckets = {
     Added: [],
     Changed: [],
+    Deprecated: [],
+    Removed: [],
     Fixed: [],
     Security: []
   };
@@ -49,13 +51,17 @@ export function formatCommitsAsChangelog(subjects) {
       buckets.Added.push(formatted);
     } else if (type === "fix") {
       buckets.Fixed.push(formatted);
+    } else if (type === "deprecate" || type === "deprecated") {
+      buckets.Deprecated.push(formatted);
+    } else if (type === "remove" || type === "removed") {
+      buckets.Removed.push(formatted);
     } else {
       buckets.Changed.push(formatted);
     }
   }
 
   const sections = [];
-  for (const heading of ["Added", "Changed", "Fixed", "Security"]) {
+  for (const heading of ["Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"]) {
     if (buckets[heading].length > 0) {
       sections.push(`### ${heading}\n${buckets[heading].map((item) => `- ${item}`).join("\n")}`);
     }
@@ -145,7 +151,7 @@ export function promoteChangelog(content, { version, date, repoUrl, fallbackSubj
   let updatedText = updatedLines.join("\n");
 
   if (repoUrl) {
-    const unreleasedRefRegex = /^\[Unreleased\]:\s*(https?:\/\/\S+?)\/compare\/([^\s.]+)\.\.\.HEAD\s*$/m;
+    const unreleasedRefRegex = /^\[Unreleased\]:\s*(https?:\/\/\S+?)\/compare\/(\S+?)\.\.\.HEAD\s*$/m;
     const refMatch = updatedText.match(unreleasedRefRegex);
     if (refMatch) {
       const baseRepo = refMatch[1];

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.5] - 2026-12-15
 
 ### Added
-- Add automated CHANGELOG.md promotion script for version bumps
+- Added automatic git-commit fallback to `scripts/release-changelog.mjs` when `## [Unreleased]` is empty during `npm version` / `pnpm release`.
 
 ## [0.3.4] - 2026-12-15
 
@@ -149,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of `supercollider-headless-mcp` with headless SuperCollider runtime provisioning, `setup_engine`, `play_code`, `stop_all`, `list_and_set_audio_device`, `export_wav`, and `get_status`.
 
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.1...v0.3.2
@@ -175,6 +176,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.1.7]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.1.4...v0.1.6
 [0.1.2]: https://github.com/dheerajstvpm/supercollider-headless-mcp/releases/tag/v0.1.2
-
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...HEAD
-[0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
