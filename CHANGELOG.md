@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-15
+
+### Added
+- Add automated CHANGELOG.md promotion script for version bumps
+
 ## [0.3.4] - 2026-12-15
 
 ### Added
@@ -170,3 +175,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.1.7]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.1.4...v0.1.6
 [0.1.2]: https://github.com/dheerajstvpm/supercollider-headless-mcp/releases/tag/v0.1.2
+
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
