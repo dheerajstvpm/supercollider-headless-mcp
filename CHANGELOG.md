@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-15
+
+### Security
+- Update zip extraction test to match existing symlink error message
+- Fix @include ReDoS, reorder zip symlink check, and document accepted risks
+- Restrict tar file types, enforce manifest filenames, and fail closed on @include
+- Harden tar parsing/pre-checks, shutdown tree kill, and Windows root check
+- Stream zip extraction, enforce releaseTag pin, and bound API/file reads
+- Scope sc3-plugins checksum pre-check, harden UNC regex, and pin CI actions
+
 ## [0.3.6] - 2026-12-15
 
 ### Changed
@@ -154,7 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of `supercollider-headless-mcp` with headless SuperCollider runtime provisioning, `setup_engine`, `play_code`, `stop_all`, `list_and_set_audio_device`, `export_wav`, and `get_status`.
 
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.3...v0.3.4
