@@ -222,11 +222,11 @@ export function resolveSafeWorkspacePath(
     );
   }
 
-  if (!options.allowRoot && canonical === workspaceRoot) {
+  const relPath = relative(workspaceRoot, canonical);
+  if (!options.allowRoot && relPath === "") {
     throw new Error("Access denied: file path cannot point to the workspace root directory itself.");
   }
 
-  const relPath = relative(workspaceRoot, canonical);
   if (relPath.includes(":")) {
     throw new Error(`Access denied: path '${inputPath}' contains disallowed ':' character.`);
   }

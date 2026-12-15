@@ -124,17 +124,29 @@ export async function fetchGitHubAssetWithValidatedRedirects(
   throw new Error(`Too many redirects while fetching ${url}`);
 }
 
-function extractSafeArchiveName(assetUrl: string, plt: string): string {
-  const parsed = validateGitHubAssetUrl(assetUrl);
+export function extractSafeArchiveName(
+  assetUrl: string,
+  plt: string,
+  options?: {
+    allowedRepoPrefix?: string;
+    allowedExtensionsByPlatform?: Record<string, RegExp>;
+  }
+): string {
+  const parsed = validateGitHubAssetUrl(assetUrl, options?.allowedRepoPrefix);
   const name = posix.basename(parsed.pathname);
   if (!name || name === "." || name === ".." || !/^[A-Za-z0-9._-]+$/.test(name)) {
     throw new Error(`Unsafe archive filename in release URL: ${name}`);
   }
-  const validExt =
-    (plt === "windows" && /\.zip$/i.test(name)) ||
-    (plt === "macos" && /\.dmg$/i.test(name)) ||
-    (plt === "linux" && /\.tar\.(xz|gz)$/i.test(name));
-  if (!validExt) {
+  const extPattern =
+    options?.allowedExtensionsByPlatform?.[plt] ??
+    (plt === "windows"
+      ? /\.zip$/i
+      : plt === "macos"
+        ? /\.dmg$/i
+        : plt === "linux"
+          ? /\.tar\.(xz|gz)$/i
+          : undefined);
+  if (!extPattern || !extPattern.test(name)) {
     throw new Error(`Unexpected archive extension for ${plt}: ${name}`);
   }
   return name;
@@ -437,12 +449,19 @@ export function validateTarEntries(listingOutput: string): void {
   }
 }
 
-function extractTarVerboseEntryPath(left: string): string {
-  const parts = left.trim().split(/\s+/);
-  if (parts.length >= 6) {
-    return parts.slice(5).join(" ");
+const TAR_VERBOSE_LEFT_REGEX =
+  /^([dlcbps-][rwxsStT-]{9}[+@.]?)\s+(\d+\/\d+)\s+(\d+)\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)\s+(.+)$/;
+
+function parseTarVerboseLeft(left: string): { sizeBytes: number; entryPath: string } {
+  const match = TAR_VERBOSE_LEFT_REGEX.exec(left.trim());
+  if (!match) {
+    throw new Error(`Refusing malformed or unsupported tar entry: ${left}`);
   }
-  return parts.pop() ?? "";
+  const sizeBytes = Number.parseInt(match[3]!, 10);
+  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+    throw new Error(`Invalid tar entry size in verbose listing: ${left}`);
+  }
+  return { sizeBytes, entryPath: match[6]!.trim() };
 }
 
 function assertNoSymlinkAncestor(entryPath: string, symlinkEntries: Map<string, string>): void {
@@ -500,10 +519,14 @@ function resolveTarTargetWithSymlinkMap(
   return parts.join("/");
 }
 
-export function validateTarVerboseEntries(verboseOutput: string): void {
+export function validateTarVerboseEntries(
+  verboseOutput: string,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES
+): number {
   const lines = verboseOutput.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   const symlinkEntries = new Map<string, string>();
   const allEntryPaths: string[] = [];
+  let totalBytes = 0;
 
   for (const line of lines) {
     if (line.startsWith("h")) {
@@ -517,7 +540,11 @@ export function validateTarVerboseEntries(verboseOutput: string): void {
       }
       const left = line.slice(0, firstArrow).trim();
       const target = line.slice(firstArrow + 4).trim();
-      const entryPath = extractTarVerboseEntryPath(left);
+      const { sizeBytes, entryPath } = parseTarVerboseLeft(left);
+      totalBytes += sizeBytes;
+      if (totalBytes > maxUncompressedBytes) {
+        throw new Error(`Refusing tar archive exceeding uncompressed size limit (> ${maxUncompressedBytes} bytes).`);
+      }
       if (!entryPath || !target || target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) {
         throw new Error(`Refusing tar archive symlink with absolute target: ${entryPath} -> ${target}`);
       }
@@ -529,7 +556,11 @@ export function validateTarVerboseEntries(verboseOutput: string): void {
       symlinkEntries.set(normalizedEntry, target);
       allEntryPaths.push(normalizedEntry);
     } else {
-      const entryPath = extractTarVerboseEntryPath(line);
+      const { sizeBytes, entryPath } = parseTarVerboseLeft(line);
+      totalBytes += sizeBytes;
+      if (totalBytes > maxUncompressedBytes) {
+        throw new Error(`Refusing tar archive exceeding uncompressed size limit (> ${maxUncompressedBytes} bytes).`);
+      }
       allEntryPaths.push(entryPath);
     }
   }
@@ -540,9 +571,15 @@ export function validateTarVerboseEntries(verboseOutput: string): void {
   for (const [entryPath, target] of symlinkEntries) {
     resolveTarTargetWithSymlinkMap(entryPath, posix.dirname(entryPath), target, symlinkEntries, 0);
   }
+  return totalBytes;
 }
 
-async function extractArchiveDirect(archivePath: string, destDir: string, plt: string): Promise<void> {
+async function extractArchiveDirect(
+  archivePath: string,
+  destDir: string,
+  plt: string,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES
+): Promise<void> {
   switch (plt) {
     case "macos": {
       const mountPoint = mkdtempSync(join(tmpdir(), "supercollider-dmg-"));
@@ -550,9 +587,12 @@ async function extractArchiveDirect(archivePath: string, destDir: string, plt: s
         execFileSync("hdiutil", ["attach", archivePath, "-mountpoint", mountPoint, "-nobrowse", "-quiet"], { stdio: "ignore" });
         try {
           const appPath = join(mountPoint, "SuperCollider.app");
-          if (existsSync(appPath)) {
+          const appStat = lstatIfExists(appPath);
+          if (appStat?.isDirectory()) {
+            assertDirectorySizeWithinLimit(appPath, maxUncompressedBytes);
             cpSync(appPath, join(destDir, "SuperCollider.app"), { recursive: true, verbatimSymlinks: true });
           } else {
+            assertDirectorySizeWithinLimit(mountPoint, maxUncompressedBytes);
             const items = readdirSync(mountPoint);
             for (const item of items) {
               cpSync(join(mountPoint, item), join(destDir, item), { recursive: true, verbatimSymlinks: true });
@@ -573,8 +613,8 @@ async function extractArchiveDirect(archivePath: string, destDir: string, plt: s
     case "linux": {
       const listing = execFileSync("tar", ["-tf", archivePath], { encoding: "utf-8" });
       validateTarEntries(listing);
-      const verboseListing = execFileSync("tar", ["-tvf", archivePath], { encoding: "utf-8" });
-      validateTarVerboseEntries(verboseListing);
+      const verboseListing = execFileSync("tar", ["-tvf", archivePath, "--numeric-owner"], { encoding: "utf-8" });
+      validateTarVerboseEntries(verboseListing, maxUncompressedBytes);
       execFileSync("tar", ["-xf", archivePath, "-C", destDir, "--no-same-owner"], { stdio: "ignore" });
       break;
     }
@@ -931,7 +971,7 @@ export async function extractArchive(archivePath: string, destDir: string, plt: 
     if (/\.zip$/i.test(archivePath)) {
       await extractZipArchive(archivePath, stagingDir, MAX_ZIP_UNCOMPRESSED_BYTES);
     } else {
-      await extractArchiveDirect(archivePath, stagingDir, plt);
+      await extractArchiveDirect(archivePath, stagingDir, plt, MAX_ZIP_UNCOMPRESSED_BYTES);
     }
     assertNoEscapingSymlinks(stagingDir);
     assertDirectorySizeWithinLimit(stagingDir, MAX_ZIP_UNCOMPRESSED_BYTES);

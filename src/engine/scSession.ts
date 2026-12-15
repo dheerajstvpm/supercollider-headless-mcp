@@ -1294,7 +1294,7 @@ export class SCSession extends EventEmitter {
         // ignore
       }
       await new Promise(resolve => setTimeout(resolve, 600));
-      if (!proc.killed) {
+      if (proc.exitCode === null && proc.signalCode === null) {
         try {
           proc.kill("SIGTERM");
         } catch {
@@ -1302,7 +1302,7 @@ export class SCSession extends EventEmitter {
         }
       }
       await new Promise(resolve => setTimeout(resolve, 300));
-      if (!proc.killed) {
+      if (proc.exitCode === null && proc.signalCode === null) {
         this.killProcessTree(proc);
       }
       this.sclang = null;

@@ -25,7 +25,9 @@ import {
 } from "../dist/utils/sclangSecurity.js";
 import {
   assertNoEscapingSymlinks,
+  assertDirectorySizeWithinLimit,
   downloadGitHubAssetBuffer,
+  extractSafeArchiveName,
   extractZipArchive,
   fetchGitHubApiJson,
   MAX_CHECKSUM_ASSET_BYTES,
@@ -412,11 +414,39 @@ describe("provisioner security", () => {
       /escaping archive root/
     );
     assert.throws(
+      () => validateTarVerboseEntries("lrwxrwxrwx 0/0 0 2024-01-01 00:00 a -> b\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 b -> a\n"),
+      /depth limit/
+    );
+    // LOW-1: reject crafted uname/gname spaces that would shift whitespace-split tokens
+    assert.throws(
       () =>
         validateTarVerboseEntries(
-          "lrwxrwxrwx 0/0 0 2024-01-01 00:00 a -> b\nlrwxrwxrwx 0/0 0 2024-01-01 00:00 b -> a\n"
+          "lrwxrwxrwx a b c d e/f 0 2024-01-01 00:00 link -> ../../outside\n"
         ),
-      /depth limit/
+      /malformed or unsupported tar entry/
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "lrwxrwxrwx a/b 0 2024-01-01 00:00 fake 0 2024-01-01 00:00 link -> ../../outside\n"
+        ),
+      /malformed or unsupported tar entry/
+    );
+    // LOW-2: enforce uncompressed size cap from tar -tvf metadata prior to tar -xf
+    assert.equal(
+      validateTarVerboseEntries(
+        "-rw-r--r-- 0/0 512 2024-01-01 00:00 SuperCollider/a.txt\n-rw-r--r-- 0/0 512 2024-01-01 00:00 SuperCollider/b.txt\n",
+        1024
+      ),
+      1024
+    );
+    assert.throws(
+      () =>
+        validateTarVerboseEntries(
+          "-rw-r--r-- 0/0 512 2024-01-01 00:00 SuperCollider/a.txt\n-rw-r--r-- 0/0 513 2024-01-01 00:00 SuperCollider/b.txt\n",
+          1024
+        ),
+      /exceeding uncompressed size limit/
     );
   });
 
@@ -1192,7 +1222,7 @@ describe("SCSession evaluation isolation & buffer cap", () => {
         version: "test",
         isManaged: false
       });
-      await assert.rejects(
+      assert.rejects(
         () =>
           session.renderAudioFile({
             code: "SinOsc.ar(440);",
@@ -1204,6 +1234,148 @@ describe("SCSession evaluation isolation & buffer cap", () => {
       );
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces case-insensitive allowRoot: false on Windows, shared archive-name checks, pre-copy dir limits, and shutdown killProcessTree", async () => {
+    // LOW-4: case-varied workspace root path must still be blocked when allowRoot is false
+    const tempWs = mkdtempSync(join(tmpdir(), "sc-mcp-rootcase-"));
+    const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    try {
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = tempWs;
+      assert.throws(
+        () => resolveSafeWorkspacePath(tempWs, { allowRoot: false }),
+        /workspace root directory itself/
+      );
+      if (process.platform === "win32") {
+        const flipped = tempWs.replace(/[A-Za-z]/, ch =>
+          ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()
+        );
+        assert.notEqual(flipped, tempWs);
+        assert.throws(
+          () => resolveSafeWorkspacePath(flipped, { allowRoot: false }),
+          /workspace root directory itself/
+        );
+        assert.equal(resolveSafeWorkspacePath(flipped, { allowRoot: true }).relativePath, "");
+      }
+    } finally {
+      if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
+      rmSync(tempWs, { recursive: true, force: true });
+    }
+
+    // INFO-1: extractSafeArchiveName validates dot segments, repo prefix, and sc3-plugins extensions
+    const sc3Opts = {
+      allowedRepoPrefix: "/supercollider/sc3-plugins/",
+      allowedExtensionsByPlatform: {
+        windows: /\.zip$/i,
+        macos: /\.zip$/i,
+        linux: /\.(zip|tar\.(xz|gz))$/i
+      }
+    };
+    assert.equal(
+      extractSafeArchiveName(
+        "https://github.com/supercollider/sc3-plugins/releases/download/Version-3.13.0/sc3-plugins-3.13.0-Windows-64bit.zip",
+        "windows",
+        sc3Opts
+      ),
+      "sc3-plugins-3.13.0-Windows-64bit.zip"
+    );
+    assert.throws(
+      () =>
+        extractSafeArchiveName(
+          "https://github.com/supercollider/sc3-plugins/releases/download/Version-3.13.0/bad$name.zip",
+          "windows",
+          sc3Opts
+        ),
+      /Unsafe archive filename/
+    );
+    assert.throws(
+      () =>
+        extractSafeArchiveName(
+          "https://github.com/supercollider/sc3-plugins/releases/download/Version-3.13.0/..",
+          "windows",
+          sc3Opts
+        ),
+      /Unexpected archive extension/
+    );
+    assert.throws(
+      () =>
+        extractSafeArchiveName(
+          "https://github.com/supercollider/sc3-plugins/releases/download/Version-3.13.0/sc3-plugins.dmg",
+          "macos",
+          sc3Opts
+        ),
+      /Unexpected archive extension/
+    );
+
+    // LOW-2: assertDirectorySizeWithinLimit rejects oversized directories prior to copy
+    const sizeDir = mkdtempSync(join(tmpdir(), "sc-mcp-dircap-"));
+    try {
+      writeFileSync(join(sizeDir, "payload.bin"), Buffer.alloc(1025, 0x41));
+      assert.throws(
+        () => assertDirectorySizeWithinLimit(sizeDir, 1024),
+        /exceeding uncompressed size limit/
+      );
+    } finally {
+      rmSync(sizeDir, { recursive: true, force: true });
+    }
+
+    // LOW-3: shutdown() must invoke killProcessTree when SIGTERM sets proc.killed=true without exiting
+    const scDir = mkdtempSync(join(tmpdir(), "sc-mcp-shutdown-"));
+    try {
+      const session = new SCSession({
+        sclangPath: process.execPath,
+        scsynthPath: process.execPath,
+        scDir,
+        version: "test",
+        isManaged: false
+      });
+
+      const stubbornSignals: string[] = [];
+      const stubbornProc = {
+        pid: undefined,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdin: {
+          writable: true,
+          write: () => true
+        },
+        kill: (sig?: NodeJS.Signals | number) => {
+          stubbornProc.killed = true;
+          stubbornSignals.push(String(sig ?? "SIGTERM"));
+          return true;
+        }
+      };
+      (session as unknown as { sclang: unknown }).sclang = stubbornProc;
+      await session.shutdown();
+      assert.deepEqual(stubbornSignals, ["SIGTERM", "SIGKILL"]);
+
+      const cleanSignals: string[] = [];
+      const cleanProc = {
+        pid: undefined,
+        killed: false,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdin: {
+          writable: true,
+          write: () => {
+            cleanProc.exitCode = 0;
+            return true;
+          }
+        },
+        kill: (sig?: NodeJS.Signals | number) => {
+          cleanProc.killed = true;
+          cleanSignals.push(String(sig ?? "SIGTERM"));
+          return true;
+        }
+      };
+      (session as unknown as { sclang: unknown }).sclang = cleanProc;
+      await session.shutdown();
+      assert.deepEqual(cleanSignals, []);
+    } finally {
+      rmSync(scDir, { recursive: true, force: true });
     }
   });
 });

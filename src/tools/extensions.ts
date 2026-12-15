@@ -12,6 +12,7 @@ import {
   assertNoEscapingSymlinks,
   downloadGitHubAssetBuffer,
   extractArchive,
+  extractSafeArchiveName,
   fetchGitHubApiJson,
   getArchName,
   getPlatformInfo,
@@ -24,6 +25,11 @@ import { assertChecksumDownloadPolicy, resolvePinnedReleaseTag } from "../utils/
 
 const EXTENSIONS_BASE = join(homedir(), ".supercollider-mcp", "extensions");
 const SC3_PLUGINS_REPO_PREFIX = "/supercollider/sc3-plugins/";
+const SC3_PLUGINS_ARCHIVE_EXTENSIONS: Record<string, RegExp> = {
+  windows: /\.zip$/i,
+  macos: /\.zip$/i,
+  linux: /\.(zip|tar\.(xz|gz))$/i
+};
 const SC3_PLUGINS_RELEASES_API = "https://api.github.com/repos/supercollider/sc3-plugins/releases";
 
 const MANAGE_EXTENSIONS_SCHEMA = z.object({
@@ -247,11 +253,10 @@ export async function manageExtensions(args: z.infer<typeof MANAGE_EXTENSIONS_SC
       throw new Error(`No suitable sc3-plugins release asset found for ${plt}/${archName}`);
     }
 
-    const parsedAsset = validateGitHubAssetUrl(assetUrl, SC3_PLUGINS_REPO_PREFIX);
-    const archiveName = parsedAsset.pathname.split("/").pop() || "sc3-plugins.zip";
-    if (!/^[A-Za-z0-9._-]+$/.test(archiveName)) {
-      throw new Error(`Unsafe sc3-plugins archive name: ${archiveName}`);
-    }
+    const archiveName = extractSafeArchiveName(assetUrl, plt, {
+      allowedRepoPrefix: SC3_PLUGINS_REPO_PREFIX,
+      allowedExtensionsByPlatform: SC3_PLUGINS_ARCHIVE_EXTENSIONS
+    });
 
     resolveArchiveChecksumPlan(
       release.assets,
