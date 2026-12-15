@@ -1553,7 +1553,7 @@ describe("SCSession evaluation isolation & buffer cap", () => {
 
       const zipPath = join(tempDir, "sym.zip");
       writeFileSync(zipPath, Buffer.concat([lfh, compressed, cd, eocd]));
-      await assert.rejects(() => extractZipArchive(zipPath, dest), /symbolic link/);
+      await assert.rejects(() => extractZipArchive(zipPath, dest), /existing symlink/);
       assert.equal(existsSync(join(outside, "newdir")), false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
