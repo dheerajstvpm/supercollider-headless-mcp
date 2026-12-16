@@ -1,5 +1,6 @@
-import { lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MAX_SYMLINK_DEPTH = 32;
 
@@ -16,13 +17,16 @@ function getUncShareRoot(targetPath: string): string | null {
   return `\\\\${server.toLowerCase()}\\${match[2]!.toLowerCase()}`;
 }
 
-function assertNoUnsafeUncAccess(workspaceRoot: string, candidatePath: string, originalInput: string): void {
+function assertNoUnsafeUncAccess(workspaceRoots: string[], candidatePath: string, originalInput: string): void {
   if (!isUncOrDevicePath(candidatePath)) return;
-  const wsShare = getUncShareRoot(workspaceRoot);
   const candShare = getUncShareRoot(candidatePath);
-  if (!wsShare || !candShare || wsShare !== candShare) {
+  const matchesRoot = candShare
+    ? workspaceRoots.some(root => getUncShareRoot(root) === candShare)
+    : false;
+  if (!matchesRoot) {
+    const rootsDisplay = workspaceRoots.length === 1 ? workspaceRoots[0]! : workspaceRoots.join(", ");
     throw new Error(
-      `Access denied: UNC or device-namespace path '${originalInput}' is outside the workspace root (${workspaceRoot}).`
+      `Access denied: UNC or device-namespace path '${originalInput}' is outside the workspace root (${rootsDisplay}).`
     );
   }
 }
@@ -46,18 +50,85 @@ const BLOCKED_BASENAMES = new Set([
 
 const RESERVED_WINDOWS_DEVICE_NAME_REGEX = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
 
+let clientWorkspaceRoots: string[] = [];
+
+function canonicalizeRoot(dirPath: string): string {
+  const resolved = resolve(dirPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /**
- * Determine the active workspace root directory.
- * Defaults to process.cwd(), overridable via SUPERCOLLIDER_MCP_WORKSPACE.
+ * Update dynamic workspace roots reported by the MCP client (`roots/list`).
+ * Ignored at resolution time whenever SUPERCOLLIDER_MCP_WORKSPACE is explicitly set.
+ */
+export function setClientWorkspaceRoots(roots: string[]): void {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawRoot of roots) {
+    const trimmed = rawRoot.trim();
+    if (!trimmed || !isAbsolute(trimmed)) continue;
+    const canonical = canonicalizeRoot(trimmed);
+    try {
+      if (!statSync(canonical).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(canonical);
+  }
+
+  clientWorkspaceRoots = deduped;
+}
+
+/**
+ * Parse MCP `file://` root URIs into validated workspace root directories.
+ * Returns the effective active workspace roots after updating.
+ */
+export function setClientWorkspaceRootsFromUris(uris: string[]): string[] {
+  const paths: string[] = [];
+  for (const rawUri of uris) {
+    const trimmed = rawUri.trim();
+    if (!trimmed.toLowerCase().startsWith("file:")) continue;
+    try {
+      paths.push(fileURLToPath(trimmed));
+    } catch {
+      // Ignore malformed file:// URIs from client roots
+    }
+  }
+  setClientWorkspaceRoots(paths);
+  return getWorkspaceRoots();
+}
+
+/**
+ * Return active workspace root directories in priority order:
+ * 1. Explicit SUPERCOLLIDER_MCP_WORKSPACE env var (single pinned root)
+ * 2. MCP client-provided workspace roots (via roots/list)
+ * 3. Current process working directory (process.cwd())
+ */
+export function getWorkspaceRoots(): string[] {
+  const configured = process.env["SUPERCOLLIDER_MCP_WORKSPACE"]?.trim();
+  if (configured) {
+    return [canonicalizeRoot(configured)];
+  }
+  if (clientWorkspaceRoots.length > 0) {
+    return [...clientWorkspaceRoots];
+  }
+  return [canonicalizeRoot(process.cwd())];
+}
+
+/**
+ * Determine the primary active workspace root directory.
+ * Defaults to MCP client roots or process.cwd(), overridable via SUPERCOLLIDER_MCP_WORKSPACE.
  */
 export function getWorkspaceRoot(): string {
-  const configured = process.env["SUPERCOLLIDER_MCP_WORKSPACE"]?.trim();
-  const base = configured ? resolve(configured) : process.cwd();
-  try {
-    return realpathSync(base);
-  } catch {
-    return resolve(base);
-  }
+  return getWorkspaceRoots()[0]!;
 }
 
 function lstatIfExists(targetPath: string) {
@@ -85,14 +156,14 @@ export function assertNotSymlink(targetPath: string): void {
  * Resolve the canonical path for a candidate path even if its leaf/parent directories
  * do not exist yet, using lstatSync so dangling symlinks cannot bypass containment.
  */
-function canonicalizeWithMissingTail(targetPath: string, workspaceRoot: string, depth: number = 0): string {
+function canonicalizeWithMissingTail(targetPath: string, workspaceRoots: string[], depth: number = 0): string {
   if (depth > MAX_SYMLINK_DEPTH) {
     throw new Error(`Access denied: too many levels of symbolic links while resolving '${targetPath}'.`);
   }
 
-  assertNoUnsafeUncAccess(workspaceRoot, targetPath, targetPath);
+  assertNoUnsafeUncAccess(workspaceRoots, targetPath, targetPath);
   const resolved = resolve(targetPath);
-  assertNoUnsafeUncAccess(workspaceRoot, resolved, targetPath);
+  assertNoUnsafeUncAccess(workspaceRoots, resolved, targetPath);
   let probe = resolved;
   let probeStat = lstatIfExists(probe);
 
@@ -107,9 +178,9 @@ function canonicalizeWithMissingTail(targetPath: string, workspaceRoot: string, 
 
   if (probeStat.isSymbolicLink()) {
     const linkTarget = readlinkSync(probe);
-    assertNoUnsafeUncAccess(workspaceRoot, linkTarget, targetPath);
+    assertNoUnsafeUncAccess(workspaceRoots, linkTarget, targetPath);
     const nextTarget = resolve(dirname(probe), linkTarget);
-    assertNoUnsafeUncAccess(workspaceRoot, nextTarget, targetPath);
+    assertNoUnsafeUncAccess(workspaceRoots, nextTarget, targetPath);
     try {
       const realTarget = realpathSync(probe);
       const tail = relative(probe, resolved);
@@ -118,7 +189,7 @@ function canonicalizeWithMissingTail(targetPath: string, workspaceRoot: string, 
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
         throw err;
       }
-      const canonicalTarget = canonicalizeWithMissingTail(nextTarget, workspaceRoot, depth + 1);
+      const canonicalTarget = canonicalizeWithMissingTail(nextTarget, workspaceRoots, depth + 1);
       const tail = relative(probe, resolved);
       return tail ? join(canonicalTarget, tail) : canonicalTarget;
     }
@@ -188,10 +259,12 @@ export function resolveSafeWorkspacePath(
     throw new Error("File path contains invalid control characters.");
   }
 
-  const workspaceRoot = getWorkspaceRoot();
+  const workspaceRoots = getWorkspaceRoots();
+  const primaryRoot = workspaceRoots[0]!;
+  const rootsDisplay = workspaceRoots.length === 1 ? primaryRoot : workspaceRoots.join(", ");
 
   let target = trimmed;
-  assertNoUnsafeUncAccess(workspaceRoot, target, inputPath);
+  assertNoUnsafeUncAccess(workspaceRoots, target, inputPath);
   const targetWithoutDrive = target.replace(/^[A-Za-z]:/, "");
   if (targetWithoutDrive.includes(":")) {
     throw new Error(`Access denied: file path '${inputPath}' contains disallowed ':' character.`);
@@ -208,24 +281,28 @@ export function resolveSafeWorkspacePath(
     target += options.ensureExtension;
   }
 
-  assertNoUnsafeUncAccess(workspaceRoot, target, inputPath);
+  assertNoUnsafeUncAccess(workspaceRoots, target, inputPath);
 
-  const rawResolved =
-    isAbsolute(target) || /^[A-Za-z]:/.test(target)
-      ? resolve(target)
-      : resolve(workspaceRoot, target);
+  const isExplicitAbsolute = isAbsolute(target) || /^[A-Za-z]:/.test(target);
+  const rawResolved = isExplicitAbsolute
+    ? resolve(target)
+    : resolve(primaryRoot, target);
 
-  assertNoUnsafeUncAccess(workspaceRoot, rawResolved, inputPath);
+  assertNoUnsafeUncAccess(workspaceRoots, rawResolved, inputPath);
 
-  const canonical = canonicalizeWithMissingTail(rawResolved, workspaceRoot);
+  const canonical = canonicalizeWithMissingTail(rawResolved, workspaceRoots);
 
-  if (!isWithinRoot(workspaceRoot, canonical)) {
+  const matchedRoot = isExplicitAbsolute
+    ? workspaceRoots.find(root => isWithinRoot(root, canonical))
+    : (isWithinRoot(primaryRoot, canonical) ? primaryRoot : undefined);
+
+  if (!matchedRoot) {
     throw new Error(
-      `Access denied: path '${inputPath}' resolves outside the workspace root (${workspaceRoot}).`
+      `Access denied: path '${inputPath}' resolves outside the workspace root (${rootsDisplay}).`
     );
   }
 
-  const relPath = relative(workspaceRoot, canonical);
+  const relPath = relative(matchedRoot, canonical);
   if (!options.allowRoot && relPath === "") {
     throw new Error("Access denied: file path cannot point to the workspace root directory itself.");
   }
@@ -239,7 +316,7 @@ export function resolveSafeWorkspacePath(
   }
 
   return {
-    workspaceRoot,
+    workspaceRoot: matchedRoot,
     fullPath: canonical,
     relativePath: relPath
   };

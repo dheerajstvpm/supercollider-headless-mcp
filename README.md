@@ -616,7 +616,7 @@ LLM: → export_scd_to_wav("song/main.scd", outputWavPath: "song/render/song.wav
 - **User advisory:** Keep tool-approval prompts enabled in your MCP client when opening untrusted `.scd` files or working with untrusted external prompts, and use an OS container/VM if you need hard isolation.
 - **Server & supply-chain safeguards (always active):**
   - GitHub release downloads (`supercollider`, `sc3-plugins`) enforce HTTPS, strict host/repo validation, archive traversal/symlink checks, and SHA-256 verification by default.
-  - File-management tools (`create_scd_file`, `update_scd_file`, `play_scd_file`, `export_scd_to_wav`, `load_audio_buffer`, `add_skill_file`) are scoped to the active workspace root (`SUPERCOLLIDER_MCP_WORKSPACE`).
+  - File-management tools (`create_scd_file`, `update_scd_file`, `play_scd_file`, `export_scd_to_wav`, `load_audio_buffer`, `add_skill_file`) are scoped to the active workspace root (`SUPERCOLLIDER_MCP_WORKSPACE`, MCP client `roots/list`, or server `cwd`).
   - `sclang`/`scsynth` child processes receive a minimal allowlisted environment (`buildSafeChildEnv`) so unrelated host secrets/tokens are not exposed.
 
 ### Ergonomic Helpers for LLMs
@@ -631,7 +631,7 @@ LLM: → export_scd_to_wav("song/main.scd", outputWavPath: "song/render/song.wav
 | Variable | Description |
 |----------|-------------|
 | `SUPERCOLLIDER_PATH` | Override auto-detected `sclang` path |
-| `SUPERCOLLIDER_MCP_WORKSPACE` | Override workspace root used by file-management tools (`.scd`, samples, audio exports) |
+| `SUPERCOLLIDER_MCP_WORKSPACE` | Override workspace root used by file-management tools (`.scd`, samples, audio exports); when unset, uses MCP client `roots/list` if available, else `cwd` |
 | `SUPERCOLLIDER_RELEASE_TAG` | Pin a specific SuperCollider release tag when provisioning |
 | `SUPERCOLLIDER_EXPECTED_SHA256` | Pin an expected 64-hex SHA-256 digest for runtime archive verification |
 | `SUPERCOLLIDER_REQUIRE_CHECKSUM` | Set `false` only if you explicitly want to permit HTTPS downloads when an upstream release lacks a checksum asset |

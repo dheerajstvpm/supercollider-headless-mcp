@@ -4,10 +4,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import {
+  getWorkspaceRoot,
+  getWorkspaceRoots,
   listWorkspaceFiles,
-  resolveSafeWorkspacePath
+  resolveSafeWorkspacePath,
+  setClientWorkspaceRoots,
+  setClientWorkspaceRootsFromUris
 } from "../dist/utils/pathSecurity.js";
 import { validateGitHubAssetUrl } from "../dist/runtime/provisioner.js";
 import { buildRenderScript, SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
@@ -439,5 +444,200 @@ describe("CLI --uninstall & local config cleanup", () => {
       "security: fix @include ReDoS and update @modelcontextprotocol/sdk"
     ]);
     assert.match(notes, /Fix `@include` ReDoS and update `@modelcontextprotocol\/sdk`/);
+  });
+});
+
+describe("MCP client roots/list workspace resolution", () => {
+  it("resolves paths across multi-root client URIs and respects SUPERCOLLIDER_MCP_WORKSPACE precedence", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-roots-"));
+    const rootA = join(tempRoot, "repo-a");
+    const rootB = join(tempRoot, "repo-b");
+    const outsideDir = join(tempRoot, "outside");
+    const filePathAsRoot = join(tempRoot, "not-a-dir.txt");
+    mkdirSync(rootA, { recursive: true });
+    mkdirSync(rootB, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(filePathAsRoot, "x");
+
+    const prevWs = process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+    delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+
+    try {
+      const active = setClientWorkspaceRootsFromUris([
+        "https://example.com/ignored",
+        pathToFileURL(filePathAsRoot).toString(),
+        pathToFileURL(join(tempRoot, "does-not-exist")).toString(),
+        pathToFileURL(rootA).toString(),
+        pathToFileURL(rootB).toString(),
+        pathToFileURL(rootA).toString()
+      ]);
+
+      assert.equal(active.length, 2);
+      assert.equal(getWorkspaceRoot(), active[0]);
+      assert.equal(getWorkspaceRoots().length, 2);
+
+      // Relative path resolves inside primary root (rootA)
+      const relResolved = resolveSafeWorkspacePath("songs/main.scd");
+      assert.equal(relResolved.workspaceRoot, active[0]);
+      assert.equal(relResolved.fullPath, join(active[0]!, "songs", "main.scd"));
+
+      // Absolute path inside secondary root (rootB) is permitted
+      const secResolved = resolveSafeWorkspacePath(join(rootB, "SKILL.md"));
+      assert.equal(secResolved.workspaceRoot, active[1]);
+      assert.equal(secResolved.fullPath, join(active[1]!, "SKILL.md"));
+
+      // Outside path is still blocked
+      assert.throws(
+        () => resolveSafeWorkspacePath(join(outsideDir, "SKILL.md")),
+        /Access denied/
+      );
+
+      // Explicit SUPERCOLLIDER_MCP_WORKSPACE overrides client roots
+      process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = outsideDir;
+      const pinned = resolveSafeWorkspacePath(join(outsideDir, "track.scd"));
+      assert.ok(pinned.fullPath.endsWith("track.scd"));
+      assert.throws(
+        () => resolveSafeWorkspacePath(join(rootA, "SKILL.md")),
+        /Access denied/
+      );
+    } finally {
+      if (prevWs === undefined) delete process.env["SUPERCOLLIDER_MCP_WORKSPACE"];
+      else process.env["SUPERCOLLIDER_MCP_WORKSPACE"] = prevWs;
+      setClientWorkspaceRoots([]);
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("queries roots/list and reacts to notifications/roots/list_changed over stdio", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "sc-mcp-stdio-roots-"));
+    const pluginDir = join(tempRoot, "plugin-cwd");
+    const repoA = join(tempRoot, "repo-a");
+    const repoB = join(tempRoot, "repo-b");
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+
+    const env = { ...process.env };
+    delete env["SUPERCOLLIDER_MCP_WORKSPACE"];
+
+    const indexScript = join(process.cwd(), "dist", "index.js");
+    const child = spawn(process.execPath, [indexScript], {
+      cwd: pluginDir,
+      env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    let activeRoots = [pathToFileURL(repoA).toString()];
+    let buffer = "";
+    const pending = new Map<number, { resolve: (msg: any) => void; reject: (err: Error) => void }>();
+    let nextId = 1;
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf-8");
+      while (true) {
+        const nl = buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && msg.method === "roots/list") {
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                roots: activeRoots.map(uri => ({ uri }))
+              }
+            }) + "\n"
+          );
+          continue;
+        }
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const waiter = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) {
+            waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          } else {
+            waiter.resolve(msg.result);
+          }
+        }
+      }
+    });
+
+    const rpc = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<any>((resolvePromise, rejectPromise) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rejectPromise(new Error(`Timed out waiting for MCP response to ${method}`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (val) => {
+            clearTimeout(timer);
+            resolvePromise(val);
+          },
+          reject: (err) => {
+            clearTimeout(timer);
+            rejectPromise(err);
+          }
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    const notify = (method: string, params: Record<string, unknown> = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    try {
+      await rpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: { roots: { listChanged: true } },
+        clientInfo: { name: "test-client", version: "1.0.0" }
+      });
+      notify("notifications/initialized");
+
+      // Write SKILL.md into repoA even though server cwd is pluginDir
+      const addRepoA = await rpc("tools/call", {
+        name: "add_skill_file",
+        arguments: { targetPath: join(repoA, "SKILL.md"), overwrite: false }
+      });
+      assert.equal(addRepoA.isError, undefined);
+      const parsedA = JSON.parse(addRepoA.content[0].text);
+      assert.equal(parsedA.success, true);
+      assert.equal(existsSync(join(repoA, "SKILL.md")), true);
+
+      // Server cwd (pluginDir) is no longer an active root
+      const addPluginDir = await rpc("tools/call", {
+        name: "add_skill_file",
+        arguments: { targetPath: join(pluginDir, "SKILL.md"), overwrite: false }
+      });
+      assert.equal(addPluginDir.isError, true);
+      assert.match(addPluginDir.content[0].text, /Access denied/);
+
+      // Switch client root to repoB via notifications/roots/list_changed
+      activeRoots = [pathToFileURL(repoB).toString()];
+      notify("notifications/roots/list_changed");
+
+      const addRepoB = await rpc("tools/call", {
+        name: "add_skill_file",
+        arguments: { targetPath: join(repoB, "SKILL.md"), overwrite: false }
+      });
+      assert.equal(addRepoB.isError, undefined);
+      const parsedB = JSON.parse(addRepoB.content[0].text);
+      assert.equal(parsedB.success, true);
+      assert.equal(existsSync(join(repoB, "SKILL.md")), true);
+    } finally {
+      const exited = new Promise<void>(resolveExit => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveExit();
+          return;
+        }
+        child.once("exit", () => resolveExit());
+      });
+      child.kill();
+      await exited;
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -6,6 +6,7 @@ import {
   ListToolsRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
+  RootsListChangedNotificationSchema,
   ErrorCode,
   McpError
 } from "@modelcontextprotocol/sdk/types.js";
@@ -62,6 +63,7 @@ import {
   assertChecksumDownloadPolicy,
   assertSafeAudioDeviceName
 } from "./utils/sclangSecurity.js";
+import { setClientWorkspaceRootsFromUris } from "./utils/pathSecurity.js";
 
 function safeAudioDeviceSchema(fieldName: string) {
   return z.string().max(256).superRefine((val, ctx) => {
@@ -234,6 +236,8 @@ const PKG_VERSION: string = (() => {
 
 class SuperColliderMCPServer {
   private server: Server;
+  private rootsRefreshInFlight: Promise<void> | null = null;
+  private hasAttemptedInitialRoots = false;
 
   constructor() {
     this.server = new Server(
@@ -250,10 +254,49 @@ class SuperColliderMCPServer {
       }
     );
 
+    this.server.oninitialized = () => {
+      void this.triggerRootsRefresh();
+    };
+
     this.setupHandlers();
   }
 
+  private triggerRootsRefresh(): Promise<void> {
+    const next = (this.rootsRefreshInFlight ?? Promise.resolve()).then(() =>
+      this.doRefreshClientRoots()
+    );
+    this.rootsRefreshInFlight = next.finally(() => {
+      if (this.rootsRefreshInFlight === next) {
+        this.rootsRefreshInFlight = null;
+      }
+    });
+    return this.rootsRefreshInFlight;
+  }
+
+  private async doRefreshClientRoots(): Promise<void> {
+    this.hasAttemptedInitialRoots = true;
+    if (process.env["SUPERCOLLIDER_MCP_WORKSPACE"]?.trim()) {
+      return;
+    }
+    if (!this.server.getClientCapabilities()?.roots) {
+      return;
+    }
+    try {
+      const response = await this.server.listRoots(undefined, { timeout: 2000 });
+      const uris = Array.isArray(response?.roots)
+        ? response.roots.map(root => root.uri).filter((u): u is string => typeof u === "string")
+        : [];
+      setClientWorkspaceRootsFromUris(uris);
+    } catch {
+      // Client may reject or time out on roots/list; fall back to process.cwd()
+    }
+  }
+
   private setupHandlers(): void {
+    this.server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
+      await this.triggerRootsRefresh();
+    });
+
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
         {
@@ -373,6 +416,13 @@ class SuperColliderMCPServer {
 
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
+
+      if (!this.hasAttemptedInitialRoots && !this.rootsRefreshInFlight && this.server.getClientCapabilities()?.roots) {
+        void this.triggerRootsRefresh();
+      }
+      if (this.rootsRefreshInFlight) {
+        await this.rootsRefreshInFlight;
+      }
 
       try {
         switch (name) {
