@@ -1228,7 +1228,7 @@ export class SCSession extends EventEmitter {
     const sclangOutPath = toSclangPath(safeOutputPath);
     const sclangOscPath = toSclangPath(oscFilePath);
     const escapedCode = escapeSclangString(opts.code);
-    const escapedSourcePath = opts.sourceFilePath ? escapeSclangString(toSclangPath(opts.sourceFilePath)) : "";
+    const escapedSourcePath = opts.sourceFilePath ? toSclangPath(opts.sourceFilePath) : "";
     const memSize = clampInt(this.options.memSize, 65536, 8192, 2097152);
     const numWireBufs = clampInt(this.options.numWireBufs, 512, 64, 4096);
 

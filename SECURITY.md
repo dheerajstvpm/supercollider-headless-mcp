@@ -26,7 +26,7 @@ The MCP server **does** enforce the following non-intrusive safeguards around pr
    - Note: `manage_extensions` with `action: "install_quark"` delegates to SuperCollider's built-in `Quarks.install`, which clones upstream git repositories at HEAD without commit pinning or checksum verification (consistent with unrestricted `sclang` execution above).
 2. **Workspace Containment on File Tools (`src/utils/pathSecurity.ts`, `src/cli/uninstall.ts`)**
    - File-oriented MCP tools (`create_scd_file`, `update_scd_file`, `play_scd_file`, `export_scd_to_wav`, `analyze_audio`, `load_audio_buffer`, `list_audio_files`, `add_skill_file`, `manage_extensions` include paths) resolve paths safely within `SUPERCOLLIDER_MCP_WORKSPACE` (or `cwd`), reject symlinks/junction escapes, and block sensitive dotfiles/startup paths (`.git`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.supercollider-mcp`, `startup.scd`, `startup.sc`).
-   - `// @include` directives in `.scd` files are workspace-contained and cycle-checked.
+   - `// @include` directives in `.scd` files are workspace-contained and cycle-checked (whereas `.loadRelative` resolves inside `sclang` via `thisProcess.nowExecutingPath` under §1 above).
    - `--uninstall --remove-local-config` verifies non-symlink containment before editing local IDE MCP configs or removing `SKILL.md`.
 3. **Subprocess & IPC Hygiene (`src/engine/scSession.ts`, `src/utils/sclangSecurity.ts`)**
    - `buildSafeChildEnv` passes only an allowlisted set of audio/OS environment variables to `sclang`/`scsynth` so unrelated host secrets (e.g., API keys, cloud tokens) are not leaked into child processes.

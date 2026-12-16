@@ -404,6 +404,13 @@ describe("CLI --uninstall & local config cleanup", () => {
     const playbackWithoutPath = buildSafePlaybackCode(`SinOsc.ar(440);`);
     assert.match(playbackWithoutPath, /var sourcePath = "";/);
 
+    const playbackWithQuoteInPath = buildSafePlaybackCode(`SinOsc.ar(440);`, `/tmp/my"song/main.scd`);
+    assert.ok(
+      playbackWithQuoteInPath.includes(`var sourcePath = "/tmp/my\\"song/main.scd";`),
+      "Expected single-escaped quote in sclang sourcePath literal"
+    );
+    assert.ok(!playbackWithQuoteInPath.includes(`\\\\"`), "Must not double-escape quotes in sourcePath");
+
     const renderWithPath = buildRenderScript({
       sclangOutPath: "C:/music/song/render/out.wav",
       sclangOscPath: "C:/tmp/out.osc",

@@ -165,7 +165,7 @@ export function buildSafePlaybackCode(scdCode: string, sourceFilePath?: string):
     prepared = prepared.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
   const escaped = escapeSclangString(prepared);
-  const escapedSourcePath = sourceFilePath ? escapeSclangString(toSclangPath(sourceFilePath)) : "";
+  const escapedSourcePath = sourceFilePath ? toSclangPath(sourceFilePath) : "";
   return `
 var cond = Condition.new;
 var evalErr = nil;
