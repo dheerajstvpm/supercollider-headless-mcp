@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-16
+
+### Added
+- Adopt main.scd + render/ song layout and support loadRelative in .scd tools
+- Adopt main.scd + render/ song layout and support loadRelative in .scd tools
+
+### Changed
+- Escape bare `@tokens` in release changelog to prevent GitHub `@mentions`
+
 ## [0.3.7] - 2026-12-15
 
 ### Security
@@ -164,7 +173,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of `supercollider-headless-mcp` with headless SuperCollider runtime provisioning, `setup_engine`, `play_code`, `stop_all`, `list_and_set_audio_device`, `export_wav`, and `get_status`.
 
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.4...v0.3.5
