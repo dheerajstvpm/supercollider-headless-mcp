@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import {
   ensureGlobalSession,
   escapeSclangString,
+  toSclangPath,
   AudioHeaderFormat,
   AudioSampleFormat,
   RenderMode
@@ -155,30 +156,40 @@ function resolveScdWithIncludes(
 
 /**
  * Prepare user .scd code for safe live playback by inserting `s.sync;` after
- * `SynthDef(...).add;` when not already present, and wrapping in `s.waitForBoot`.
+ * `SynthDef(...).add;` when not already present, setting `thisProcess.nowExecutingPath`
+ * for `loadRelative`/`resolveRelative`, and wrapping in `s.waitForBoot`.
  */
-function buildSafePlaybackCode(scdCode: string): string {
+export function buildSafePlaybackCode(scdCode: string, sourceFilePath?: string): string {
   let prepared = scdCode;
   if (/SynthDef\s*\(/.test(prepared) && !/s\.sync/.test(prepared)) {
     prepared = prepared.replace(/\)\.add\s*;/g, ").add;\ns.sync;");
   }
   const escaped = escapeSclangString(prepared);
+  const escapedSourcePath = sourceFilePath ? escapeSclangString(toSclangPath(sourceFilePath)) : "";
   return `
 var cond = Condition.new;
 var evalErr = nil;
 var evalRes = nil;
+var sourcePath = "${escapedSourcePath}";
 s.waitForBoot({
   var fn;
+  var prevPath = thisProcess.nowExecutingPath;
   s.sync;
   fn = "${escaped}".compile;
   if (fn.isNil) {
     evalErr = "Syntax error in .scd code";
   } {
+    if (sourcePath.size > 0) {
+      thisProcess.nowExecutingPath = sourcePath;
+    };
     try {
       evalRes = fn.value;
       s.sync;
     } { |e|
       evalErr = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
+    };
+    if (sourcePath.size > 0) {
+      thisProcess.nowExecutingPath = prevPath;
     };
   };
   cond.unhang;
@@ -212,7 +223,7 @@ export async function createScdFile(args: z.infer<typeof CREATE_SCD_FILE_SCHEMA>
   if (args.autoPlay) {
     const resolvedCode = resolveScdWithIncludes(filePath, formattedCode, [], `create_scd_file (${relPath})`);
     const session = await ensureGlobalSession();
-    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
+    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode, filePath));
     playResult = {
       output: result.output,
       error: result.error,
@@ -261,7 +272,7 @@ export async function updateScdFile(args: z.infer<typeof UPDATE_SCD_FILE_SCHEMA>
   if (args.autoPlay) {
     const resolvedCode = resolveScdWithIncludes(filePath, newCode, [], `update_scd_file (${relPath})`);
     const session = await ensureGlobalSession();
-    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
+    const result = await session.evaluate(buildSafePlaybackCode(resolvedCode, filePath));
     playResult = {
       output: result.output,
       error: result.error,
@@ -302,7 +313,7 @@ export async function playScdFile(args: z.infer<typeof PLAY_SCD_FILE_SCHEMA>) {
     await session.stopAll();
   }
 
-  const result = await session.evaluate(buildSafePlaybackCode(resolvedCode));
+  const result = await session.evaluate(buildSafePlaybackCode(resolvedCode, filePath));
 
   return {
     success: result.error === null,
@@ -368,7 +379,8 @@ export async function exportScdToWav(args: z.infer<typeof EXPORT_SCD_TO_WAV_SCHE
     headerFormat,
     sampleFormat: sampleFormatToSc(args.bitDepth || "int24"),
     channels: args.channels,
-    renderMode: (args.renderMode ?? "auto") as RenderMode
+    renderMode: (args.renderMode ?? "auto") as RenderMode,
+    sourceFilePath: filePath
   });
 
   const relOutputPath = relative(workspaceRoot, rendered.outputPath);

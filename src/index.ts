@@ -170,9 +170,9 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
 === FILE-FIRST WORKFLOW (follow this for all music tasks) ===
 
 1. CREATE: When user asks to compose, make a beat, design a sound, or start a song:
-   → Call create_scd_file to save code to a .scd file in their project (e.g., "song/01_synths.scd")
-   → Set autoPlay: true to hear it immediately
-   → This gives them a permanent source file they can version-control
+   → Call create_scd_file to save code to .scd files in their project (e.g., "song/01_synths.scd", "song/02_patterns.scd", "song/03_arrangement.scd", "song/main.scd")
+   → Set autoPlay: true to hear it immediately (or autoPlay: false on parts and autoPlay: true on main.scd)
+   → This gives them permanent source files they can version-control
 
 2. UPDATE: When user asks to tweak, adjust, modify, or iterate:
    → Call update_scd_file with searchBlock + replaceBlock for surgical edits
@@ -181,14 +181,14 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
    → Disk and live state stay synchronized
 
 3. PLAY: When user wants to hear a saved composition:
-   → Call play_scd_file — loads from disk, evaluates in live session
-   → Supports workspace-safe '// @include "01_synths.scd"' directives and includeFiles
-   → Use stopPrevious: false to layer files (synths.scd + drums.scd + melody.scd)
+   → Call play_scd_file — loads from disk, evaluates in live session (e.g., "song/main.scd")
+   → Supports workspace-safe '// @include "01_synths.scd"' directives, includeFiles, and standard .loadRelative (thisProcess.nowExecutingPath is set automatically)
+   → Use stopPrevious: false to layer files (01_synths.scd + 02_patterns.scd + 03_arrangement.scd)
    → Use stopPrevious: true to replace current sound
 
 4. EXPORT: When user asks to bounce, render, download, or save audio:
-   → Call export_scd_to_wav — fast offline NRT (Score & Pattern.asScore) + realtime fallback
-   → Supports WAV/AIFF/CAF/FLAC, mono/stereo/multichannel, and includeFiles
+   → Call export_scd_to_wav (e.g., filePath: "song/main.scd", outputWavPath: "song/render/song.wav") — fast offline NRT (Score & Pattern.asScore) + realtime fallback
+   → Supports WAV/AIFF/CAF/FLAC, mono/stereo/multichannel, '// @include', includeFiles, and .loadRelative
    → Returns verified file path, size, duration, channels, and render mode
 
 5. OBSERVABILITY, CONTROL & ECOSYSTEM:
@@ -200,7 +200,7 @@ All tools operate on .scd files in the user's workspace — persistent, Git-trac
    → manage_extensions: install/uninstall sc3-plugins, Quarks, or add/remove workspace extension paths
 
 === WORKSPACE HELPERS & SECURITY MODEL ===
-- Multi-file modular .scd: use // @include "01_synths.scd" or includeFiles for clean project organization.
+- Multi-file modular .scd: organize songs as main.scd + 01_synths.scd + 02_patterns.scd + 03_arrangement.scd + render/ (using '// @include "01_synths.scd"' or .loadRelative with a synchronous-when-booted guard).
 - Audio samples: put files in the workspace, discover with list_audio_files, load into ~mcpBuffers[\\key] with load_audio_buffer.
 - Extensions/Quarks: use manage_extensions (install_sc3_plugins, add_include_path, install_quark, uninstall_sc3_plugins, remove_include_path, uninstall_quark).
 - Security model: sclang has no built-in language sandbox and executes with the host user's permissions by design (see SECURITY.md); file-tool paths stay scoped to the workspace and downloads verify SHA-256 checksums by default.
@@ -464,7 +464,7 @@ class SuperColliderMCPServer {
         },
         {
           name: "create_song_project",
-          description: "Scaffold a clean multi-file .scd project structure (01_synths.scd, 02_patterns.scd, 03_arrangement.scd) for a new song",
+          description: "Scaffold a clean multi-file .scd project structure (main.scd, 01_synths.scd, 02_patterns.scd, 03_arrangement.scd, render/) for a new song",
           arguments: [
             { name: "projectName", description: "Project folder name (e.g., 'my-song')", required: true },
             { name: "style", description: "Musical style (ambient, techno, experimental, etc.)", required: false },
@@ -673,14 +673,16 @@ Generate a complete, well-commented SynthDef for the specified type with the req
           role: "user",
           content: {
             type: "text",
-            text: `Scaffold a new SuperCollider song project in folder "${projectName}/" with three .scd files:
+            text: `Scaffold a new SuperCollider song project in folder "${projectName}/" with four .scd files and a render/ folder for exports:
 
 **Project Structure:**
 \`\`\`
 ${projectName}/
-├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── main.scd           # Entry point (runs in both MCP & standalone SuperCollider IDE)
+├── 01_synths.scd      # SynthDef definitions + shared buses
 ├── 02_patterns.scd    # Pdef patterns for each instrument/voice
 ├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro, transitions
+└── render/            # Exported audio files (e.g., render/${projectName}.wav)
 \`\`\`
 
 **Requirements:**
@@ -688,16 +690,18 @@ ${projectName}/
 - Tempo: ${bpm} BPM
 - Key: ${key}
 - Use built-in SynthDefs where possible: \\warmStrings, \\soloFlute, \\subBass, \\pluckSynth, \\kick, \\snare, \\hihat
-- Define custom SynthDefs in 01_synths.scd if needed
+- Define custom SynthDefs and any shared buses in 01_synths.scd (do NOT wrap 01–03 in s.waitForBoot)
 - 02_patterns.scd: Define Pdefs for each voice (bass, lead, pads, drums, etc.)
 - 03_arrangement.scd: Use Pdef(\\arrangement, Ppar([...])).play with Pseq/Ppar for song sections
-- All files should be playable independently AND together (layerable via play_scd_file)
+- main.scd: Single entry point that loads 01_synths.scd -> 02_patterns.scd -> 03_arrangement.scd
+- All files should be playable independently AND together via main.scd or play_scd_file
 
 **File 1: 01_synths.scd**
 - s.sync; SynthDef definitions; .add; s.sync
 
 **File 2: 02_patterns.scd**
-- s.sync; Pdef(\\bass, ...); Pdef(\\lead, ...); Pdef(\\drums, ...); etc.
+- s.sync; TempoClock.default.tempo = ${bpm} / 60;
+- Pdef(\\bass, ...); Pdef(\\lead, ...); Pdef(\\drums, ...); etc.
 - Each Pdef uses instruments from 01_synths.scd or built-ins
 
 **File 3: 03_arrangement.scd**
@@ -710,7 +714,30 @@ ${projectName}/
   ])).play;
 - Or use Pseq for section-based arrangement
 
-Generate all three files as separate create_scd_file calls. Start with 01_synths.scd. (The SuperCollider engine starts automatically when verifying classes or playing files.)`,
+**File 4: main.scd**
+- Use the synchronous-when-booted guard so main.scd works in BOTH MCP (play_scd_file + fast NRT export_scd_to_wav) AND standalone SuperCollider IDE:
+\`\`\`supercollider
+(
+var run = {
+	"01_synths.scd".loadRelative;
+	s.sync;
+	"02_patterns.scd".loadRelative;
+	s.sync;
+	"03_arrangement.scd".loadRelative;
+};
+if (s.serverRunning and: { thisThread.isKindOf(Routine) }) {
+	run.value;
+} {
+	s.waitForBoot(run);
+};
+)
+\`\`\`
+(Alternatively, for MCP-only projects you can use \`// @include "01_synths.scd"\`, \`// @include "02_patterns.scd"\`, \`// @include "03_arrangement.scd"\`.)
+
+**Exporting Audio:**
+- Call \`export_scd_to_wav\` with \`filePath: "${projectName}/main.scd"\` and \`outputWavPath: "${projectName}/render/${projectName}.wav"\`.
+
+Generate all four .scd files as separate create_scd_file calls (start with 01_synths.scd, autoPlay: false on 01–03 and autoPlay: true on main.scd). (The SuperCollider engine starts automatically when verifying classes or playing files.)`,
           }
         }
       ]

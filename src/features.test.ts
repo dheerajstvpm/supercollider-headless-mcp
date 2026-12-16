@@ -10,8 +10,8 @@ import {
   resolveSafeWorkspacePath
 } from "../dist/utils/pathSecurity.js";
 import { validateGitHubAssetUrl } from "../dist/runtime/provisioner.js";
-import { SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
-import { playScdFile } from "../dist/tools/scdFiles.js";
+import { buildRenderScript, SCSession, shutdownGlobalSession } from "../dist/engine/scSession.js";
+import { buildSafePlaybackCode, playScdFile } from "../dist/tools/scdFiles.js";
 import { listAudioFiles } from "../dist/tools/observability.js";
 import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
@@ -277,6 +277,19 @@ describe("engine lifecycle: auto-start prompts & shutdown_engine", () => {
       const promptText = promptRes.messages[0].content.text as string;
       assert.match(promptText, /boots automatically/i);
       assert.doesNotMatch(promptText, /Ensure the audio engine is running/i);
+
+      const songPromptRes = await rpc("prompts/get", {
+        name: "create_song_project",
+        arguments: { projectName: "clean-horizon", style: "house", bpm: "122", key: "D major" }
+      });
+      const songPromptText = songPromptRes.messages[0].content.text as string;
+      assert.match(songPromptText, /main\.scd/);
+      assert.match(songPromptText, /01_synths\.scd/);
+      assert.match(songPromptText, /02_patterns\.scd/);
+      assert.match(songPromptText, /03_arrangement\.scd/);
+      assert.match(songPromptText, /render\//);
+      assert.match(songPromptText, /loadRelative/);
+      assert.match(songPromptText, /thisThread\.isKindOf\(Routine\)/);
     } finally {
       child.stdin.end();
       child.kill();
@@ -380,6 +393,34 @@ describe("CLI --uninstall & local config cleanup", () => {
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("sets and restores thisProcess.nowExecutingPath in playback and render scripts when a source file path is provided", () => {
+    const playbackWithPath = buildSafePlaybackCode(`"01_synths.scd".loadRelative;`, "C:\\music\\song\\main.scd");
+    assert.match(playbackWithPath, /var sourcePath = "C:\/music\/song\/main\.scd";/);
+    assert.match(playbackWithPath, /thisProcess\.nowExecutingPath = sourcePath;/);
+    assert.match(playbackWithPath, /thisProcess\.nowExecutingPath = prevPath;/);
+
+    const playbackWithoutPath = buildSafePlaybackCode(`SinOsc.ar(440);`);
+    assert.match(playbackWithoutPath, /var sourcePath = "";/);
+
+    const renderWithPath = buildRenderScript({
+      sclangOutPath: "C:/music/song/render/out.wav",
+      sclangOscPath: "C:/tmp/out.osc",
+      sampleRate: 48000,
+      headerFormat: "wav",
+      sampleFormat: "int24",
+      channels: 2,
+      duration: 30,
+      renderMode: "auto",
+      escapedCode: "01_synths.scd.loadRelative;",
+      escapedSourcePath: "C:/music/song/main.scd",
+      memSize: 65536,
+      numWireBufs: 512
+    });
+    assert.match(renderWithPath, /var sourcePath = "C:\/music\/song\/main\.scd";/);
+    assert.match(renderWithPath, /thisProcess\.nowExecutingPath = sourcePath;/);
+    assert.match(renderWithPath, /runUserFn\.value/);
   });
 
   it("wraps bare @tokens in backticks in release changelog notes to avoid accidental GitHub @mentions", () => {

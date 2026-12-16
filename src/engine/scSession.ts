@@ -101,6 +101,7 @@ export interface RenderAudioOptions {
   sampleFormat?: AudioSampleFormat;
   channels?: number;
   renderMode?: RenderMode;
+  sourceFilePath?: string;
 }
 
 export interface RenderAudioResult {
@@ -465,6 +466,7 @@ export interface BuildRenderScriptParams {
   duration: number;
   renderMode: RenderMode;
   escapedCode: string;
+  escapedSourcePath?: string;
   memSize: number;
   numWireBufs: number;
 }
@@ -481,6 +483,7 @@ export function buildRenderScript(params: BuildRenderScriptParams): string {
     duration,
     renderMode,
     escapedCode,
+    escapedSourcePath = "",
     memSize,
     numWireBufs
   } = params;
@@ -494,11 +497,27 @@ var sampleFormat = "${sampleFormat}";
 var channels = ${channels};
 var dur = ${duration};
 var renderMode = "${renderMode}";
+var sourcePath = "${escapedSourcePath}";
 var cond = Condition.new;
 var nrtDone = false;
 var usedMode = "realtime";
 var userFn, userResult = nil;
 var exportError = nil;
+var runUserFn = {
+  var prevPath = thisProcess.nowExecutingPath;
+  var res;
+  if (sourcePath.size > 0) {
+    thisProcess.nowExecutingPath = sourcePath;
+  };
+  protect {
+    res = userFn.value;
+  } {
+    if (sourcePath.size > 0) {
+      thisProcess.nowExecutingPath = prevPath;
+    };
+  };
+  res;
+};
 
 s.waitForBoot({
   s.sync;
@@ -519,7 +538,7 @@ s.waitForBoot({
           or: { peekCode.contains("Synth(") };
 
         if (peekCode.contains("Score(") or: { peekCode.contains("Score.new") }) {
-          userResult = userFn.value;
+          userResult = runUserFn.value;
           if (userResult.isKindOf(Score)) {
             var nrtCond = Condition.new;
             var nrtOpts = ServerOptions.new
@@ -551,7 +570,7 @@ s.waitForBoot({
             var newPlaying, targetPat = nil;
             Pdef.all.do(_.stop);
             s.sync;
-            userResult = userFn.value;
+            userResult = runUserFn.value;
             s.sync;
             newPlaying = Pdef.all.select(_.isPlaying);
             if (newPlaying.notEmpty) {
@@ -648,7 +667,7 @@ s.waitForBoot({
           s.sync;
 
           try {
-            userFn.value;
+            runUserFn.value;
             s.sync;
           } { |e|
             exportError = if (e.respondsTo(\\errorString)) { e.errorString } { e.asString };
@@ -1209,6 +1228,7 @@ export class SCSession extends EventEmitter {
     const sclangOutPath = toSclangPath(safeOutputPath);
     const sclangOscPath = toSclangPath(oscFilePath);
     const escapedCode = escapeSclangString(opts.code);
+    const escapedSourcePath = opts.sourceFilePath ? escapeSclangString(toSclangPath(opts.sourceFilePath)) : "";
     const memSize = clampInt(this.options.memSize, 65536, 8192, 2097152);
     const numWireBufs = clampInt(this.options.numWireBufs, 512, 64, 4096);
 
@@ -1222,6 +1242,7 @@ export class SCSession extends EventEmitter {
       duration,
       renderMode,
       escapedCode,
+      escapedSourcePath,
       memSize,
       numWireBufs
     });

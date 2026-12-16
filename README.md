@@ -318,8 +318,8 @@ await mcp.callTool("play_scd_file", { filePath: "my-song/01_synths.scd", stopPre
 await mcp.callTool("play_scd_file", { filePath: "my-song/02_patterns.scd", stopPrevious: false });
 await mcp.callTool("play_scd_file", { filePath: "my-song/03_arrangement.scd", stopPrevious: false });
 
-// Or replace current sound
-await mcp.callTool("play_scd_file", { filePath: "my-song/full-arrangement.scd", stopPrevious: true });
+// Or play the full project via its main entry point
+await mcp.callTool("play_scd_file", { filePath: "my-song/main.scd", stopPrevious: true });
 ```
 
 **Returns:** Execution output, errors, return value.
@@ -333,7 +333,7 @@ Render **any** `.scd` file to WAV using robust dual-mode pipeline:
 
 ```typescript
 await mcp.callTool("export_scd_to_wav", {
-  filePath: "my-song/03_arrangement.scd",
+  filePath: "my-song/main.scd",
   outputWavPath: "my-song/render/final-track.wav",  // Optional: defaults to <filename>.wav next to .scd
   durationSeconds: 60,
   sampleRate: 48000,
@@ -499,13 +499,34 @@ await mcp.getPrompt("sound_recipe", {
 });
 ```
 
-**Generates three files via `create_scd_file`:**
+**Generates four `.scd` files + `render/` export convention via `create_scd_file`:**
 ```
 my-ambient-track/
-├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── main.scd           # Single entry point (works in both MCP & standalone SuperCollider IDE)
+├── 01_synths.scd      # SynthDef definitions + shared buses
 ├── 02_patterns.scd    # Pdef patterns for each instrument/voice
 ├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro, transitions
+└── render/            # Exported audio files (e.g. render/my-ambient-track.wav)
 ```
+
+`main.scd` uses a synchronous-when-booted guard with `loadRelative` so it works both in standalone SuperCollider IDE and in MCP (`play_scd_file` + fast offline NRT `export_scd_to_wav`):
+```supercollider
+(
+var run = {
+	"01_synths.scd".loadRelative;
+	s.sync;
+	"02_patterns.scd".loadRelative;
+	s.sync;
+	"03_arrangement.scd".loadRelative;
+};
+if (s.serverRunning and: { thisThread.isKindOf(Routine) }) {
+	run.value;
+} {
+	s.waitForBoot(run);
+};
+)
+```
+*(Alternatively, for MCP-only entry points you can use `// @include "01_synths.scd"` directives.)*
 
 ---
 
@@ -556,9 +577,10 @@ The server now encourages a **file-first workflow** so users get persistent, Git
 ### When user asks to CREATE music:
 ```
 User: "Make an ambient track with pads and bass"
-LLM: → create_scd_file("song/01_synths.scd", synthDefCode, autoPlay: true)
-LLM: → create_scd_file("song/02_patterns.scd", patternCode, autoPlay: true)
-LLM: → create_scd_file("song/03_arrangement.scd", arrangementCode, autoPlay: true)
+LLM: → create_scd_file("song/01_synths.scd", synthDefCode, autoPlay: false)
+LLM: → create_scd_file("song/02_patterns.scd", patternCode, autoPlay: false)
+LLM: → create_scd_file("song/03_arrangement.scd", arrangementCode, autoPlay: false)
+LLM: → create_scd_file("song/main.scd", mainLoaderCode, autoPlay: true)
 ```
 
 ### When user asks to TWEAK:
@@ -570,13 +592,13 @@ LLM: → update_scd_file("song/02_patterns.scd", searchBlock: "...old bass Pdef.
 ### When user wants to HEAR a saved composition:
 ```
 User: "Play my song"
-LLM: → play_scd_file("song/03_arrangement.scd", stopPrevious: true)
+LLM: → play_scd_file("song/main.scd", stopPrevious: true)
 ```
 
 ### When user wants to EXPORT audio:
 ```
 User: "Export a 2-minute WAV"
-LLM: → export_scd_to_wav("song/03_arrangement.scd", durationSeconds: 120)
+LLM: → export_scd_to_wav("song/main.scd", outputWavPath: "song/render/song.wav", durationSeconds: 120)
 ```
 
 ### Benefits:
@@ -600,7 +622,7 @@ LLM: → export_scd_to_wav("song/03_arrangement.scd", durationSeconds: 120)
 ### Ergonomic Helpers for LLMs
 | What you want to do | Built-in MCP helper |
 |---------------------|---------------------|
-| Split songs into multiple `.scd` files | Add `// @include "01_synths.scd"` in your `.scd` file or pass `includeFiles` to `play_scd_file` / `export_scd_to_wav` |
+| Split songs into multiple `.scd` files | Use `main.scd` with `.loadRelative` (plus `if (s.serverRunning and: { thisThread.isKindOf(Routine) })` guard), `// @include "01_synths.scd"`, or `includeFiles` in `play_scd_file` / `export_scd_to_wav` |
 | Scan & load workspace audio samples | Call `list_audio_files` and `load_audio_buffer` to populate `~mcpBuffers[\key]` (auto-included in NRT export) |
 | Install or remove `sc3-plugins`, Quarks, or extension paths | Call `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`) |
 | Offline NRT audio export | Call `export_scd_to_wav` or `export_wav` (`renderMode: "auto"` or `"nrt"`) |

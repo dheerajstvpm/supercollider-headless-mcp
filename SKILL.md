@@ -108,14 +108,14 @@ await mcp.callTool("update_scd_file", {
 await mcp.callTool("play_scd_file", { filePath: "my-song/01_synths.scd", stopPrevious: false });
 await mcp.callTool("play_scd_file", { filePath: "my-song/02_patterns.scd", stopPrevious: false });
 
-// Or replace current sound
-await mcp.callTool("play_scd_file", { filePath: "my-song/full.scd", stopPrevious: true });
+// Or play the full project via its main entry point
+await mcp.callTool("play_scd_file", { filePath: "my-song/main.scd", stopPrevious: true });
 ```
 
 ### Step 4: EXPORT — Render to Verified `.wav`
 ```typescript
 await mcp.callTool("export_scd_to_wav", {
-  filePath: "my-song/03_arrangement.scd",
+  filePath: "my-song/main.scd",
   outputWavPath: "my-song/render/final.wav",
   durationSeconds: 60,
   sampleRate: 48000,
@@ -178,7 +178,7 @@ await mcp.callTool("export_scd_to_wav", {
 | `add_skill` | Copy `SKILL.md` into the current project root (`add_skill_file`) |
 | `compose_track` | Generate complete multi-track composition |
 | `design_synth` | Design custom SynthDef with best practices |
-| `create_song_project` | Scaffold 3-file `.scd` project structure |
+| `create_song_project` | Scaffold 4-file `.scd` project structure (`main.scd`, `01_synths.scd`, `02_patterns.scd`, `03_arrangement.scd`) + `render/` |
 | `learn_supercollider` | Interactive, audible step-by-step SuperCollider lessons |
 | `sound_recipe` | Deconstruct any target sound into a commented, live-tweakable `.scd` recipe |
 
@@ -188,10 +188,29 @@ await mcp.callTool("export_scd_to_wav", {
 
 ```
 my-song/
-├── 01_synths.scd      # SynthDef definitions (custom + built-in aliases)
+├── main.scd           # Single entry point (MCP + standalone SuperCollider IDE)
+├── 01_synths.scd      # SynthDef definitions + shared buses
 ├── 02_patterns.scd    # Pdef patterns for each instrument/voice
 ├── 03_arrangement.scd # Song structure: intro, verse, chorus, outro
 └── render/            # Exported .wav files
+```
+
+Recommended `main.scd` (works in both MCP live/NRT and standalone SuperCollider IDE):
+```supercollider
+(
+var run = {
+	"01_synths.scd".loadRelative;
+	s.sync;
+	"02_patterns.scd".loadRelative;
+	s.sync;
+	"03_arrangement.scd".loadRelative;
+};
+if (s.serverRunning and: { thisThread.isKindOf(Routine) }) {
+	run.value;
+} {
+	s.waitForBoot(run);
+};
+)
 ```
 
 ---
@@ -209,7 +228,7 @@ my-song/
 
 ### Recommended MCP Helpers & Security Note
 
-- **Multi-file `.scd` projects**: Use `// @include "01_synths.scd"` or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` for clean workspace-relative composition.
+- **Multi-file `.scd` projects**: Use `main.scd` with `.loadRelative` (plus `if (s.serverRunning and: { thisThread.isKindOf(Routine) })` guard), `// @include "01_synths.scd"`, or `includeFiles: ["01_synths.scd"]` in `play_scd_file` / `export_scd_to_wav` (`thisProcess.nowExecutingPath` is set automatically for file tools).
 - **Sample loading**: Place audio files in the workspace, discover them with `list_audio_files`, and load them via `load_audio_buffer` into `~mcpBuffers[\key]`.
 - **Plugins & Quarks**: Use `manage_extensions` (`install_sc3_plugins`, `uninstall_sc3_plugins`, `add_include_path`, `remove_include_path`, `install_quark`, `uninstall_quark`).
 - **Teaching users**: Use `learn_supercollider` (and `lookup_sc_docs` on `Guides/` or `Tutorials/`) to give hands-on, audible lessons and runnable recipes.
