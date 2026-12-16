@@ -20,20 +20,16 @@ That's it. The server automatically:
 4. Boots `scsynth` in headless mode with a versatile starter SynthDef library
 5. Exposes **23 MCP tools + 7 reusable prompts** (exposed as `/` slash commands in compatible clients) for audio synthesis, spatial/multichannel audio, algorithmic composition, interactive SuperCollider learning, live observability, MIDI, extensions (`sc3-plugins`/Quarks), and **file-first music workflows** — with **automatic engine startup** on your first music prompt and explicit **`shutdown_engine`** cleanup
 
-## 📦 Supported MCP Clients
+## 📦 Adding to Your MCP Client
 
-| Client | Config Location / Command |
-|--------|---------------------------|
-| **Claude Code** | `claude mcp add supercollider -- npx -y supercollider-headless-mcp@latest` |
-| **VS Code (Copilot)** | `.vscode/mcp.json` (uses `"servers"` root key — see below) |
-| **Cursor** | `.cursor/mcp.json` (or Settings → MCP → Add server) |
-| **Cline** | `.cline/mcp_settings.json` (or Settings → MCP Servers → Add) |
-| **Windsurf** | Settings → MCP → Add server |
-| **Google Antigravity** | Repo plugin `.agents/plugins/supercollider/mcp_config.json` (recommended) or `~/.gemini/config/mcp_config.json` |
+### Fastest: Ask Your Coding Agent
+If you're using an agentic harness (Claude Code, Cursor, Cline, Windsurf, Copilot, or Antigravity), ask it directly:
 
-### Standard Configuration (`Cursor`, `Cline`, `Windsurf`, `Claude Desktop`, `Antigravity` global)
+> *"Add `npx -y supercollider-headless-mcp` as an MCP server."*
 
-Use this JSON in `.cursor/mcp.json`, `.cline/mcp_settings.json`, or your client's global MCP config:
+*(Tip: If your agent has web access and you want it to check client-specific quirks—like `SUPERCOLLIDER_MCP_WORKSPACE` for Google Antigravity—point it to `https://github.com/dheerajstvpm/supercollider-headless-mcp#readme`, or expand the notes below. Chat-only clients without file/shell access like Claude Desktop still require adding the JSON manually, and most clients need a reload/restart after editing config.)*
+
+### Standard JSON (`Cursor`, `Cline`, `Windsurf`, `Claude Desktop`, `Antigravity` global)
 
 ```json
 {
@@ -46,7 +42,17 @@ Use this JSON in `.cursor/mcp.json`, `.cline/mcp_settings.json`, or your client'
 }
 ```
 
-### Client-Specific Notes
+<details>
+<summary><strong>Client-specific commands, file paths &amp; notes</strong> (Claude Code, VS Code, Cursor, Cline, Windsurf, Google Antigravity)</summary>
+
+| Client | Config Location / Command |
+|--------|---------------------------|
+| **Claude Code** | `claude mcp add supercollider -- npx -y supercollider-headless-mcp@latest` |
+| **VS Code (Copilot)** | `.vscode/mcp.json` (uses `"servers"` root key — see below) |
+| **Cursor** | `.cursor/mcp.json` (or Settings → MCP → Add server) |
+| **Cline** | `.cline/mcp_settings.json` (or Settings → MCP Servers → Add) |
+| **Windsurf** | Settings → MCP → Add server |
+| **Google Antigravity** | Repo plugin `.agents/plugins/supercollider/mcp_config.json` (recommended) or `~/.gemini/config/mcp_config.json` |
 
 - **VS Code / Copilot (`.vscode/mcp.json`):** Uses `"servers"` instead of `"mcpServers"`:
   ```json
@@ -68,6 +74,8 @@ Use this JSON in `.cursor/mcp.json`, `.cline/mcp_settings.json`, or your client'
   }
   ```
   > Enable the workspace `supercollider` plugin once in Antigravity's Plugins manager if it starts disabled, then reload/start a new session.
+
+</details>
 
 ---
 
