@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 [![Status: Active Development](https://img.shields.io/badge/status-active%20development-orange.svg)](https://github.com/dheerajstvpm/supercollider-headless-mcp)
+[![Glama MCP Server](https://glama.ai/mcp/servers/dheerajstvpm/supercollider-headless-mcp/badges/score.svg)](https://glama.ai/mcp/servers/dheerajstvpm/supercollider-headless-mcp)
 
 A **Model Context Protocol (MCP) server** that gives any AI coding agent unrestricted access to **SuperCollider** audio synthesis (`scsynth` / `supernova`) and algorithmic composition (`sclang`) — **zero manual setup required**.
 
@@ -288,4 +289,6 @@ npx -y supercollider-headless-mcp
 - **Requirements:** **Node.js** ≥ 18 (no SuperCollider installation needed — auto-provisioned)
 - **License:** MIT — see [LICENSE](LICENSE)
 - **Acknowledgments:** [SuperCollider](https://supercollider.github.io/), [Model Context Protocol](https://modelcontextprotocol.io/), [@modelcontextprotocol/sdk](https://github.com/modelcontextprotocol/typescript-sdk)
-- **Links:** [npm](https://www.npmjs.com/package/supercollider-headless-mcp) · [GitHub](https://github.com/dheerajstvpm/supercollider-headless-mcp) · [Issues](https://github.com/dheerajstvpm/supercollider-headless-mcp/issues)
+- **Links:** [npm](https://www.npmjs.com/package/supercollider-headless-mcp) · [GitHub](https://github.com/dheerajstvpm/supercollider-headless-mcp) · [Glama](https://glama.ai/mcp/servers/dheerajstvpm/supercollider-headless-mcp) · [Issues](https://github.com/dheerajstvpm/supercollider-headless-mcp/issues)
+
+> Try it on [Glama](https://glama.ai/mcp/servers/dheerajstvpm/supercollider-headless-mcp) to browse all 23 tools, check its quality score, or test it online with [MCP Inspector](https://glama.ai/mcp/inspector).
