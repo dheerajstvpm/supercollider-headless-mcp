@@ -21,7 +21,9 @@
     "test": "node --test src/security.test.ts src/features.test.ts",
     "prepublishOnly": "pnpm run build",
     "version": "node scripts/release-changelog.mjs && node scripts/sync-server-json.mjs && git add CHANGELOG.md server.json",
-    "release": "pnpm run build && pnpm test && npm version patch && git push --follow-tags"
+    "release": "pnpm run build && pnpm test && npm version patch && git push --follow-tags",
+    "mcp:validate": "mcp-publisher validate",
+    "mcp:publish": "mcp-publisher validate && mcp-publisher wait-for-npm && mcp-publisher publish"
   },
   "keywords": [
     "mcp",
