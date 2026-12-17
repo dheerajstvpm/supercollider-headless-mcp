@@ -1,5 +1,6 @@
 {
   "name": "supercollider-headless-mcp",
+  "mcpName": "io.github.dheerajstvpm/supercollider-headless-mcp",
   "version": "0.3.11",
   "description": "MCP server for SuperCollider audio synthesis and algorithmic composition with live SCDoc access and file-first .scd workflows",
   "type": "module",
@@ -19,7 +20,7 @@
     "build": "tsc",
     "test": "node --test src/security.test.ts src/features.test.ts",
     "prepublishOnly": "pnpm run build",
-    "version": "node scripts/release-changelog.mjs && git add CHANGELOG.md",
+    "version": "node scripts/release-changelog.mjs && node scripts/sync-server-json.mjs && git add CHANGELOG.md server.json",
     "release": "pnpm run build && pnpm test && npm version patch && git push --follow-tags"
   },
   "keywords": [

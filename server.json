@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dheerajstvpm/supercollider-headless-mcp",
+  "title": "SuperCollider Headless MCP",
+  "description": "SuperCollider audio synthesis & composition MCP server with live SCDoc and .scd workflows.",
+  "websiteUrl": "https://github.com/dheerajstvpm/supercollider-headless-mcp#readme",
+  "repository": {
+    "url": "https://github.com/dheerajstvpm/supercollider-headless-mcp",
+    "source": "github"
+  },
+  "version": "0.3.11",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "supercollider-headless-mcp",
+      "version": "0.3.11",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "SUPERCOLLIDER_MCP_WORKSPACE",
+          "description": "Override workspace root for .scd files, samples, and exports (defaults to MCP roots or cwd)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "SUPERCOLLIDER_PATH",
+          "description": "Override auto-detected sclang executable path (SuperCollider auto-provisions if omitted)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

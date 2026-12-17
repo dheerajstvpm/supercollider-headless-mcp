@@ -22,6 +22,8 @@ import { learnSuperCollider, LEARNING_TOPICS } from "../dist/tools/learning.js";
 import { uninstallManagedData } from "../dist/cli/uninstall.js";
 // @ts-ignore Plain ESM script outside src/
 import { escapeReleaseMentions, formatCommitsAsChangelog } from "../scripts/release-changelog.mjs";
+// @ts-ignore Plain ESM script outside src/
+import { syncServerJsonVersion } from "../scripts/sync-server-json.mjs";
 
 describe("workspace sample discovery & multi-format paths", () => {
   let tempRoot: string;
@@ -444,6 +446,19 @@ describe("CLI --uninstall & local config cleanup", () => {
       "security: fix @include ReDoS and update @modelcontextprotocol/sdk"
     ]);
     assert.match(notes, /Fix `@include` ReDoS and update `@modelcontextprotocol\/sdk`/);
+  });
+
+  it("keeps server.json aligned with package.json mcpName and version", () => {
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    const manifest = JSON.parse(readFileSync("server.json", "utf8"));
+    assert.equal(manifest.name, pkg.mcpName);
+    assert.equal(manifest.version, pkg.version);
+    assert.equal(manifest.packages[0]?.identifier, pkg.name);
+    assert.equal(manifest.packages[0]?.version, pkg.version);
+
+    const bumped = JSON.parse(syncServerJsonVersion(JSON.stringify(manifest), "9.9.9", pkg.name));
+    assert.equal(bumped.version, "9.9.9");
+    assert.equal(bumped.packages[0]?.version, "9.9.9");
   });
 });
 
