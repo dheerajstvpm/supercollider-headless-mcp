@@ -1,7 +1,7 @@
 {
   "name": "supercollider-headless-mcp",
   "mcpName": "io.github.dheerajstvpm/supercollider-headless-mcp",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "description": "MCP server for SuperCollider audio synthesis and algorithmic composition with live SCDoc access and file-first .scd workflows",
   "type": "module",
   "main": "dist/index.js",

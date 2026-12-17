@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-17
+
+### Changed
+- Add Glama MCP server badge and listing link to README
+- Add mcp:validate and mcp:publish npm scripts
+
 ## [0.3.12] - 2026-12-17
 
 ### Added
@@ -194,7 +200,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release of `supercollider-headless-mcp` with headless SuperCollider runtime provisioning, `setup_engine`, `play_code`, `stop_all`, `list_and_set_audio_device`, `export_wav`, and `get_status`.
 
-[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/dheerajstvpm/supercollider-headless-mcp/compare/v0.3.9...v0.3.10

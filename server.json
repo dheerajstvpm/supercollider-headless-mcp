@@ -8,13 +8,13 @@
     "url": "https://github.com/dheerajstvpm/supercollider-headless-mcp",
     "source": "github"
   },
-  "version": "0.3.12",
+  "version": "0.3.13",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "supercollider-headless-mcp",
-      "version": "0.3.12",
+      "version": "0.3.13",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
